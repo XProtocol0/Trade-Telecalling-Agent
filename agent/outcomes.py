@@ -1,0 +1,115 @@
+"""Where call outcomes go: confirmed orders (OMS-ready JSON), callbacks, complaints,
+escalations, do-not-call requests, market insights and call summaries.
+
+Each outcome is written twice: a row in SQLite (for the API and dashboard) and a file in
+the output folder (orders/<order_id>.json, <kind>.jsonl) that an OMS or a person can pick up.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime
+from pathlib import Path
+
+from agent import config
+
+EVENT_KINDS = {"callback", "complaint", "escalation", "do_not_call", "market_insight",
+               "call_summary", "wrong_person", "unclear_speech"}
+
+OUTCOME_SCHEMA = """
+CREATE TABLE IF NOT EXISTS orders (
+    order_id TEXT PRIMARY KEY, retailer_id TEXT, distributor_id TEXT, call_id TEXT,
+    order_value_inr REAL, confirmation_status TEXT, confirmed_at TEXT, record_json TEXT);
+CREATE TABLE IF NOT EXISTS call_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, call_id TEXT, retailer_id TEXT,
+    created_at TEXT, payload_json TEXT);
+
+-- One row per retailer: the workbook's Do_Not_Call flag combined with requests made on
+-- calls. `do_not_call` is 'Yes' if either source says so. A view (not a column update)
+-- so the answer survives the master tables being rebuilt from the workbook.
+CREATE VIEW IF NOT EXISTS retailer_do_not_call AS
+SELECT p.retailer_id,
+       CASE WHEN p.do_not_call = 1 OR r.retailer_id IS NOT NULL THEN 'Yes' ELSE 'No' END
+           AS do_not_call,
+       CASE WHEN p.do_not_call = 1 THEN 'Yes' ELSE 'No' END AS flag_in_workbook,
+       CASE WHEN r.retailer_id IS NOT NULL THEN 'Yes' ELSE 'No' END AS requested_on_call,
+       r.first_requested_at, r.call_id
+FROM preferences p
+LEFT JOIN (SELECT retailer_id, MIN(created_at) AS first_requested_at, MIN(call_id) AS call_id
+           FROM call_events WHERE kind = 'do_not_call' GROUP BY retailer_id) r
+       ON r.retailer_id = p.retailer_id;
+"""
+
+
+class OutcomeStore:
+    def __init__(self, db_path: Path | str | None = None, output_dir: Path | str | None = None):
+        self.db_path = Path(db_path or config.DB_PATH)
+        self.output_dir = Path(output_dir or config.OUTPUT_DIR)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        with self._con() as con:
+            con.executescript(OUTCOME_SCHEMA)
+
+    def _con(self) -> sqlite3.Connection:
+        return sqlite3.connect(self.db_path)
+
+    # ------------------------------------------------------------------ writes
+    def save_order(self, record: dict) -> Path:
+        with self._con() as con:
+            con.execute("INSERT OR REPLACE INTO orders VALUES (?,?,?,?,?,?,?,?)", (
+                record["order_id"], record["retailer_id"], record["distributor_id"],
+                record["call_id"], record["order_value_inr"], record["confirmation_status"],
+                record["confirmed_at"], json.dumps(record, ensure_ascii=False)))
+        path = self.output_dir / "orders" / f"{record['order_id']}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record, indent=2, ensure_ascii=False))
+        return path
+
+    def record_event(self, kind: str, call_id: str, retailer_id: str, payload: dict,
+                     at: datetime | None = None) -> dict:
+        if kind not in EVENT_KINDS:
+            raise ValueError(f"Unknown outcome kind {kind!r}")
+        created = (at or datetime.now()).isoformat(timespec="seconds")
+        with self._con() as con:
+            cur = con.execute(
+                "INSERT INTO call_events (kind, call_id, retailer_id, created_at, payload_json) "
+                "VALUES (?,?,?,?,?)",
+                (kind, call_id, retailer_id, created, json.dumps(payload, ensure_ascii=False)))
+            event_id = cur.lastrowid
+        row = {"id": event_id, "kind": kind, "call_id": call_id, "retailer_id": retailer_id,
+               "created_at": created, **payload}
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.output_dir / f"{kind}.jsonl", "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        return row
+
+    # ------------------------------------------------------------------ reads
+    def events(self, kind: str | None = None, retailer_id: str | None = None) -> list[dict]:
+        sql, args = "SELECT * FROM call_events WHERE 1=1", []
+        if kind:
+            sql, args = sql + " AND kind = ?", args + [kind]
+        if retailer_id:
+            sql, args = sql + " AND retailer_id = ?", args + [retailer_id]
+        with self._con() as con:
+            con.row_factory = sqlite3.Row
+            rows = con.execute(sql + " ORDER BY id", args).fetchall()
+        return [{**{k: r[k] for k in r.keys() if k != "payload_json"}, **json.loads(r["payload_json"])}
+                for r in rows]
+
+    def orders(self, retailer_id: str | None = None) -> list[dict]:
+        sql, args = "SELECT record_json FROM orders", []
+        if retailer_id:
+            sql, args = sql + " WHERE retailer_id = ?", [retailer_id]
+        with self._con() as con:
+            return [json.loads(r[0]) for r in con.execute(sql + " ORDER BY confirmed_at", args)]
+
+    def dnc_retailers(self) -> set[str]:
+        return {e["retailer_id"] for e in self.events("do_not_call")}
+
+    def pending_callbacks(self) -> dict[str, datetime]:
+        """Latest requested callback time per retailer."""
+        out: dict[str, datetime] = {}
+        for e in self.events("callback"):
+            if e.get("callback_at"):
+                out[e["retailer_id"]] = datetime.fromisoformat(e["callback_at"])
+        return out

@@ -1,0 +1,567 @@
+"""Tools the conversation model can call during a call, and the call session that runs them.
+
+The LLM decides *what to say*; these tools decide *what is true and allowed*. Every tool
+returns a JSON-able dict: {"ok": bool, "code": str, "message": str, ...data}. The message is
+written as guidance for the model ("Ask the retailer ...").
+
+Guards enforced here, whatever the model does:
+* a Do_Not_Call retailer can never be dialled (CallNotAllowed)
+* nothing about the retailer's purchases is available until verify_identity(True) (CS15)
+* SKU and quantity are resolved deterministically; anything unclear comes back as
+  NEEDS_CLARIFICATION instead of a guess (CS07, CS11, CS12, CS18)
+* stock limits, read-back and confirmation rules live in order_state.Order
+* at most one cross-sell per call, and only after the main order has started (CS14)
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Any, Callable
+
+from agent.context import full_brief, public_brief, render_brief
+from agent.data_loader import DataStore
+from agent.order_state import Order, OrderStatus, Result
+from agent.outcomes import OutcomeStore
+from agent.quantity import QtyStatus, parse_quantity, resolve_units
+from agent.recommender import Recommender
+from agent.scheduler import is_dialable, next_window_start
+from agent.sku_resolver import SkuResolver
+
+UNCLEAR_ESCALATE_AFTER = 2   # suggest a callback/human after more than 2 unclear turns (CS18)
+
+COMPLAINT_TYPES = ["wrong_quantity", "wrong_product", "damaged", "missing_items",
+                   "late_delivery", "billing", "expired", "other"]
+ESCALATION_REASONS = ["retailer_request", "complaint", "discount_request", "pricing_dispute",
+                      "repeated_misunderstanding", "out_of_scope", "negative_sentiment", "other"]
+INSIGHT_TYPES = ["competitor_promotion", "competitor_product", "demand_signal",
+                 "pricing_feedback", "product_feedback", "other"]
+CALL_OUTCOMES = ["order_placed", "no_order", "callback_scheduled", "escalated",
+                 "do_not_call", "wrong_person", "not_reachable"]
+LINE_SOURCES = ["requested", "recommended", "cross_sell", "trade_up", "alternative"]
+
+
+class CallNotAllowed(Exception):
+    pass
+
+
+def _q_props() -> dict:
+    return {
+        "quantity": {"type": ["number", "string"],
+                     "description": "The number the retailer said, as digits if possible (e.g. 15). "
+                                    "Leave out if they used words only."},
+        "unit": {"type": "string",
+                 "description": "Unit word exactly as said, romanised: pieces, pcs, bottle, packet, "
+                                "litre, kg, box, peti, carton, darjan/dozen ... Leave out if none."},
+        "quantity_text": {"type": "string",
+                          "description": "The quantity phrase as said, romanised, e.g. 'dhai darjan', "
+                                         "'pichhli baar jitna', 'thoda zyada', '10 boxes'. Only the "
+                                         "quantity part, not the product name."},
+    }
+
+
+TOOL_SCHEMAS: list[dict] = [
+    {"name": "verify_identity",
+     "description": "Record whether the person on the phone confirmed they are the retailer/shop "
+                    "being called (owner or someone authorised to order). Call this before any talk "
+                    "about orders. If true, returns the retailer's full brief. If false, the call must "
+                    "end politely without sharing any information.",
+     "parameters": {"type": "object", "properties": {
+         "is_correct_retailer": {"type": "boolean"},
+         "notes": {"type": "string", "description": "e.g. 'owner Ramesh speaking', 'wrong number'"}},
+         "required": ["is_correct_retailer"]}},
+    {"name": "find_product",
+     "description": "Look up a product the retailer mentioned (any language, romanised): returns the "
+                    "matching SKU or the options to ask about, with pack size, billing price, MRP and "
+                    "stock. Use for product, price and pack-size questions.",
+     "parameters": {"type": "object", "properties": {
+         "product_mention": {"type": "string", "description": "e.g. 'Parachute chhota', 'safola gold 5 litre'"}},
+         "required": ["product_mention"]}},
+    {"name": "check_inventory",
+     "description": "Distributor stock for one SKU, with in-stock alternatives if it is unavailable.",
+     "parameters": {"type": "object", "properties": {"sku_id": {"type": "string"}},
+                    "required": ["sku_id"]}},
+    {"name": "get_recommendations",
+     "description": "Products due for replenishment with suggested quantities (capped by stock), "
+                    "and usual products that are unavailable now.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"name": "get_cross_sell",
+     "description": "The single cross-sell/upsell to offer in this call. Only after at least one item "
+                    "is in the order. Returns nothing if already offered or not relevant.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"name": "add_item",
+     "description": "Add a product line. Pass what the retailer said; the tool resolves the SKU and "
+                    "converts the quantity. If it returns NEEDS_CLARIFICATION, ask the question it gives "
+                    "and do not assume.",
+     "parameters": {"type": "object", "properties": {
+         "product_mention": {"type": "string"},
+         "sku_id": {"type": "string", "description": "Only if already confirmed via find_product."},
+         **_q_props(),
+         "source": {"type": "string", "enum": LINE_SOURCES}},
+         "required": ["product_mention"]}},
+    {"name": "update_item",
+     "description": "Change the quantity of a line already in the order. change='set' for a new total "
+                    "(e.g. 10 -> 15), 'increase'/'decrease' for 'aur 5' / '5 kam'.",
+     "parameters": {"type": "object", "properties": {
+         "sku_id": {"type": "string"}, "product_mention": {"type": "string"}, **_q_props(),
+         "change": {"type": "string", "enum": ["set", "increase", "decrease"]}},
+         "required": []}},
+    {"name": "remove_item",
+     "description": "Remove a line from the order.",
+     "parameters": {"type": "object", "properties": {"sku_id": {"type": "string"},
+                                                     "product_mention": {"type": "string"}},
+                    "required": []}},
+    {"name": "get_order_summary",
+     "description": "Current order lines and total, without starting the read-back.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"name": "read_back_order",
+     "description": "Start the read-back: returns every line and the total to read out, plus "
+                    "summary_version. Any later change needs a new read-back.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"name": "confirm_order",
+     "description": "Finalise the order ONLY after the retailer clearly said yes to the latest "
+                    "read-back. Creates the order record for the distributor.",
+     "parameters": {"type": "object", "properties": {
+         "summary_version": {"type": "integer"},
+         "retailer_said": {"type": "string", "description": "The retailer's words of confirmation"}},
+         "required": ["summary_version", "retailer_said"]}},
+    {"name": "schedule_callback",
+     "description": "Record a callback the retailer asked for or agreed to. Do not push an order.",
+     "parameters": {"type": "object", "properties": {
+         "when_text": {"type": "string", "description": "As said, e.g. 'after 5 PM', 'kal subah'"},
+         "callback_at": {"type": "string", "description": "ISO datetime if you can work it out, "
+                                                         "e.g. 2026-11-20T17:00"},
+         "reason": {"type": "string"}},
+         "required": ["when_text"]}},
+    {"name": "log_complaint",
+     "description": "Record a complaint about a previous order or delivery. It is also escalated to "
+                    "the sales team. Acknowledge it before anything else.",
+     "parameters": {"type": "object", "properties": {
+         "issue_type": {"type": "string", "enum": COMPLAINT_TYPES},
+         "description": {"type": "string"},
+         "related_sku": {"type": "string"}},
+         "required": ["issue_type", "description"]}},
+    {"name": "escalate_to_human",
+     "description": "Hand over to a human sales representative (they will call back).",
+     "parameters": {"type": "object", "properties": {
+         "reason": {"type": "string", "enum": ESCALATION_REASONS},
+         "details": {"type": "string"},
+         "urgency": {"type": "string", "enum": ["normal", "high"]}},
+         "required": ["reason", "details"]}},
+    {"name": "set_do_not_call",
+     "description": "The retailer asked not to be called again. Records it and cancels any draft order.",
+     "parameters": {"type": "object", "properties": {"reason": {"type": "string"}},
+                    "required": []}},
+    {"name": "log_market_insight",
+     "description": "Record useful market information the retailer shared (competitor schemes, demand, "
+                    "feedback). Never invent it.",
+     "parameters": {"type": "object", "properties": {
+         "insight_type": {"type": "string", "enum": INSIGHT_TYPES},
+         "details": {"type": "string"}, "brand": {"type": "string"}},
+         "required": ["insight_type", "details"]}},
+    {"name": "note_unclear_speech",
+     "description": "Call when you could not understand the product or quantity and must ask again.",
+     "parameters": {"type": "object", "properties": {
+         "what": {"type": "string", "enum": ["product", "quantity", "other"]},
+         "heard": {"type": "string"}},
+         "required": ["what"]}},
+    {"name": "end_call",
+     "description": "End the call with its outcome. An unconfirmed order is discarded.",
+     "parameters": {"type": "object", "properties": {
+         "outcome": {"type": "string", "enum": CALL_OUTCOMES},
+         "summary": {"type": "string"}},
+         "required": ["outcome"]}},
+]
+
+_NEEDS_IDENTITY = {"get_recommendations", "get_cross_sell", "add_item", "update_item",
+                   "remove_item", "get_order_summary", "read_back_order", "confirm_order",
+                   "check_inventory", "log_complaint"}
+
+
+def _r(ok: bool, code: str, message: str, **data) -> dict:
+    return {"ok": ok, "code": code, "message": message, **data}
+
+
+class CallSession:
+    """One outbound call to one retailer."""
+
+    def __init__(self, store: DataStore, retailer_id: str, outcomes: OutcomeStore, *,
+                 call_id: str | None = None, clock: Callable[[], datetime] = datetime.now,
+                 language: str | None = None):
+        ok, why = is_dialable(store, retailer_id, outcomes.dnc_retailers())
+        if not ok:
+            raise CallNotAllowed(f"{retailer_id}: {why}")
+        self.store = store
+        self.outcomes = outcomes
+        self.retailer_id = retailer_id
+        self.retailer = store.retailer(retailer_id)
+        self.clock = clock
+        self.call_id = call_id or f"CALL-{uuid.uuid4().hex[:8].upper()}"
+        self.language = language or store.preference(retailer_id).preferred_language
+        self.started_at = clock()
+        self.order = Order(store, retailer_id, call_id=self.call_id, language=self.language, clock=clock)
+        self.rec = Recommender(store)
+        self.resolver = SkuResolver(store)
+        self.identity_verified = False
+        self.cross_sell_offered: dict | None = None
+        self.unclear_count = 0
+        self.ended = False
+        self.outcome: str | None = None
+        self.log: list[dict] = []
+        self.flags: set[str] = set()   # complaint, escalated, callback, dnc, insight
+
+    # ------------------------------------------------------------------ entry point
+    def brief(self) -> dict:
+        """What the model may know right now."""
+        if self.identity_verified:
+            return full_brief(self.store, self.retailer_id, self.rec)
+        return public_brief(self.store, self.retailer_id)
+
+    def brief_text(self) -> str:
+        return render_brief(self.brief())
+
+    def execute(self, name: str, args: dict | None = None) -> dict:
+        args = dict(args or {})
+        handler = getattr(self, f"_t_{name}", None)
+        if handler is None:
+            result = _r(False, "UNKNOWN_TOOL", f"No tool named {name}.")
+        elif self.ended:
+            result = _r(False, "CALL_ENDED", "The call has ended.")
+        elif name in _NEEDS_IDENTITY and not self.identity_verified:
+            result = _r(False, "IDENTITY_NOT_VERIFIED",
+                        "Confirm you are speaking to the right shop (verify_identity) before discussing "
+                        "orders. Do not share any purchase or order details yet.")
+        else:
+            try:
+                result = handler(**args)
+            except TypeError as exc:
+                result = _r(False, "BAD_ARGUMENTS", f"Invalid arguments for {name}: {exc}")
+        self.log.append({"at": self.clock().isoformat(timespec="seconds"), "tool": name,
+                         "args": args, "code": result.get("code"), "ok": result.get("ok")})
+        return result
+
+    # ------------------------------------------------------------------ helpers
+    def _event(self, kind: str, payload: dict) -> dict:
+        return self.outcomes.record_event(kind, self.call_id, self.retailer_id, payload, at=self.clock())
+
+    def _history_skus(self) -> list[str]:
+        return [h.sku_id for h in self.store.history_for(self.retailer_id)]
+
+    def _product_info(self, sku_id: str) -> dict:
+        p = self.store.product(sku_id)
+        inv = self.store.stock(self.retailer.distributor_id, sku_id)
+        h = self.store.history_row(self.retailer_id, sku_id) if self.identity_verified else None
+        info = {"sku_id": sku_id, "product": p.product_name, "brand": p.brand, "pack_size": p.pack_size,
+                "selling_unit": p.selling_unit, "billing_price_inr": p.billing_price_inr,
+                "mrp_inr": p.mrp_inr, "retailer_margin_inr": round(p.mrp_inr - p.billing_price_inr, 2),
+                "moq_units": p.moq_units,
+                "available_units": inv.available_units if inv else 0,
+                "stock_status": inv.stock_status if inv else "Unknown"}
+        if h:
+            info["their_last_qty"] = h.last_qty
+        return info
+
+    def _resolve_sku(self, product_mention: str | None, sku_id: str | None,
+                     quantity_unit: str | None = None, pack_hint=None) -> tuple[str | None, dict | None]:
+        if sku_id:
+            sku_id = sku_id.strip().upper()
+            if sku_id in self.store.products:
+                return sku_id, None
+            return None, _r(False, "UNKNOWN_SKU", f"{sku_id} is not a valid SKU.")
+        if not product_mention:
+            return None, _r(False, "NEEDS_CLARIFICATION", "Which product?", clarify="product")
+        res = self.resolver.resolve(product_mention, quantity_unit=quantity_unit,
+                                    history_skus=self._history_skus(), pack_hint=pack_hint)
+        if res.resolved:
+            return res.sku_id, None
+        if res.status == "not_found":
+            return None, _r(False, "PRODUCT_NOT_FOUND",
+                            f"No Marico product matches '{product_mention}'. Ask them to name the "
+                            "brand and pack, or say it is not something we supply.", clarify="product")
+        return None, _r(False, "NEEDS_CLARIFICATION", res.reason, clarify=res.clarify,
+                        options=[self._product_info(s) for s in res.candidates],
+                        suggested=res.suggested, assumptions=res.assumptions)
+
+    def _out_of_stock(self, sku_id: str) -> dict:
+        alts = self.rec.alternatives(self.retailer_id, sku_id)
+        p = self.store.product(sku_id)
+        return _r(False, "OUT_OF_STOCK",
+                  f"{p.display_name} is out of stock at the distributor and cannot be ordered. Say so "
+                  "plainly, offer the in-stock alternative once, and accept a no without pressure.",
+                  sku_id=sku_id, alternatives=[a.to_dict() for a in alts])
+
+    def _quantity(self, sku_id: str, quantity: Any, unit: str | None, quantity_text: str | None,
+                  parse=None) -> tuple[int | None, dict | None, dict]:
+        p = self.store.product(sku_id)
+        parse = parse or parse_quantity(quantity_text if quantity_text else quantity, unit, self.language)
+        if (parse.status in (QtyStatus.AMBIGUOUS, QtyStatus.UNPARSED)
+                and quantity_text and quantity is not None):
+            # model passed both; trust the explicit number if the phrase was unclear
+            alt = parse_quantity(quantity, unit, self.language)
+            if alt.status == QtyStatus.OK:
+                parse = alt
+        h = self.store.history_row(self.retailer_id, sku_id)
+        res = resolve_units(parse, p.measure, p.selling_unit, h.last_qty if h else None)
+        meta = {"heard": parse.text, "interpreted_as": parse.status.value,
+                "derived_from": res.derived_from, "notes": res.notes}
+        if not res.ok:
+            extra = {}
+            if res.needs == "agent_proposal":
+                q, capped, why = self.rec.suggest_quantity(self.retailer_id, sku_id)
+                extra = {"proposal_qty": q, "proposal_reason": why}
+            return None, _r(False, "NEEDS_CLARIFICATION", res.message, clarify=res.needs,
+                            sku_id=sku_id, **extra, **meta), meta
+        return res.qty_units, None, {**meta, "conversion": res.message}
+
+    # ------------------------------------------------------------------ tools
+    def _t_verify_identity(self, is_correct_retailer: bool, notes: str = "") -> dict:
+        if not is_correct_retailer:
+            self._event("wrong_person", {"notes": notes})
+            self.ended, self.outcome = True, "wrong_person"
+            self._event("call_summary", self._summary_payload("wrong_person", notes))
+            return _r(True, "WRONG_PERSON",
+                      "Apologise for the disturbance and end the call. Do not mention the retailer's "
+                      "orders, products or any details.")
+        self.identity_verified = True
+        b = self.brief()
+        return _r(True, "VERIFIED", "Identity confirmed. Use the brief to personalise the call.",
+                  brief=b, brief_text=render_brief(b))
+
+    def _t_find_product(self, product_mention: str) -> dict:
+        sku, err = self._resolve_sku(product_mention, None)
+        if err:
+            if not self.identity_verified and "options" in err:
+                for o in err["options"]:
+                    o.pop("their_last_qty", None)
+            return err
+        return _r(True, "FOUND", "Product found.", product=self._product_info(sku))
+
+    def _t_check_inventory(self, sku_id: str) -> dict:
+        sku_id = sku_id.strip().upper()
+        if sku_id not in self.store.products:
+            return _r(False, "UNKNOWN_SKU", f"{sku_id} is not a valid SKU.")
+        info = self._product_info(sku_id)
+        if info["available_units"] <= 0:
+            return {**self._out_of_stock(sku_id), "product": info}
+        return _r(True, "IN_STOCK", f"{info['available_units']} units available ({info['stock_status']}).",
+                  product=info)
+
+    def _t_get_recommendations(self) -> dict:
+        in_order = set(self.order.lines)
+        reps = self.rec.replenishment(self.retailer_id, exclude=in_order)
+        return _r(True, "RECOMMENDATIONS",
+                  "Suggest these one or two at a time, anchored on what they bought last time. "
+                  "Quantities are suggestions; the retailer decides.",
+                  replenish=[r.to_dict() for r in reps],
+                  unavailable_usuals=self.rec.unavailable_usuals(self.retailer_id))
+
+    def _t_get_cross_sell(self) -> dict:
+        if self.cross_sell_offered is not None:
+            return _r(False, "ALREADY_OFFERED", "A suggestion was already made in this call; do not push another.")
+        if not self.order.lines:
+            return _r(False, "TOO_EARLY", "Capture the main order first, then make one suggestion.")
+        if self.flags & {"complaint", "escalated", "callback"}:
+            return _r(False, "NOT_APPROPRIATE", "The retailer has raised an issue or is short of time; skip the cross-sell.")
+        xs = self.rec.cross_sell(self.retailer_id, exclude=set(self.order.lines))
+        self.cross_sell_offered = xs.to_dict() if xs else {}
+        if not xs:
+            return _r(False, "NO_SUGGESTION", "No relevant in-stock cross-sell for this retailer.")
+        return _r(True, "CROSS_SELL",
+                  "Offer this once, in one sentence, with the reason. If they say no, move on.",
+                  suggestion=xs.to_dict())
+
+    def _t_add_item(self, product_mention: str = "", sku_id: str | None = None, quantity: Any = None,
+                    unit: str | None = None, quantity_text: str | None = None,
+                    source: str = "requested") -> dict:
+        if source not in LINE_SOURCES:
+            source = "requested"
+        parse = parse_quantity(quantity_text if quantity_text else quantity, unit, self.language)
+        qunit = parse.unit if parse.unit in ("l", "ml", "g", "kg") else None
+        sku, err = self._resolve_sku(product_mention, sku_id, quantity_unit=qunit, pack_hint=parse.pack_hint)
+        if err:
+            return err
+        if self.order.available_units(sku) <= 0:
+            return self._out_of_stock(sku)
+        qty, err, meta = self._quantity(sku, quantity, unit, quantity_text, parse)
+        if err:
+            return err
+        res = self.order.add_item(sku, qty, source=source, notes=meta.get("notes"))
+        out = res.to_dict()
+        if res.ok:
+            out["interpretation"] = meta
+            if meta.get("derived_from") in ("history", "measure", "dozen"):
+                out["message"] += f" ({meta['conversion']}) Say the number back to the retailer."
+        return out
+
+    def _sku_in_order(self, sku_id: str | None, product_mention: str | None) -> tuple[str | None, dict | None]:
+        if sku_id:
+            sku = sku_id.strip().upper()
+            return (sku, None) if sku in self.order.lines else (
+                None, _r(False, "NOT_IN_ORDER", f"{sku} is not in the order."))
+        if product_mention:
+            res = self.resolver.resolve(product_mention, history_skus=list(self.order.lines))
+            in_order = [s for s in res.candidates if s in self.order.lines]
+            if len(in_order) == 1:
+                return in_order[0], None
+            if len(in_order) > 1:
+                return None, _r(False, "NEEDS_CLARIFICATION", "More than one order line matches; ask which one.",
+                                options=[self.order.lines[s].to_dict() for s in in_order])
+        return None, _r(False, "NOT_IN_ORDER", "Which line in the order do they mean?",
+                        lines=[line.to_dict() for line in self.order.lines.values()])
+
+    def _t_update_item(self, sku_id: str | None = None, product_mention: str | None = None,
+                       quantity: Any = None, unit: str | None = None, quantity_text: str | None = None,
+                       change: str = "set") -> dict:
+        sku, err = self._sku_in_order(sku_id, product_mention)
+        if err:
+            return err
+        qty, err, meta = self._quantity(sku, quantity, unit, quantity_text)
+        if err:
+            return err
+        current = self.order.lines[sku].qty_units
+        new = {"set": qty, "increase": current + qty, "decrease": current - qty}.get(change, qty)
+        if new <= 0:
+            return _r(False, "NEEDS_CLARIFICATION",
+                      f"That leaves {new}. Do they want to remove the item instead?", sku_id=sku)
+        out = self.order.update_item(sku, new).to_dict()
+        if out.get("ok"):
+            out["interpretation"] = meta
+        return out
+
+    def _t_remove_item(self, sku_id: str | None = None, product_mention: str | None = None) -> dict:
+        sku, err = self._sku_in_order(sku_id, product_mention)
+        if err:
+            return err
+        return self.order.remove_item(sku).to_dict()
+
+    def _t_get_order_summary(self) -> dict:
+        return _r(True, "SUMMARY", "Current order.", **self.order.summary())
+
+    def _t_read_back_order(self) -> dict:
+        res = self.order.read_back()
+        if not res.ok and res.code == "OUT_OF_STOCK":
+            return self._out_of_stock(res.data["sku_id"])
+        return res.to_dict()
+
+    def _t_confirm_order(self, summary_version: int, retailer_said: str) -> dict:
+        try:
+            version = int(summary_version)
+        except (TypeError, ValueError):
+            return _r(False, "BAD_ARGUMENTS", "summary_version must be the number from read_back_order.")
+        res: Result = self.order.confirm(version)
+        if not res.ok:
+            return res.to_dict()
+        record = res.data["order"]
+        record["retailer_confirmation"] = retailer_said
+        path = self.outcomes.save_order(record)
+        return _r(True, "CONFIRMED",
+                  "Order placed. Thank the retailer and tell them it is confirmed.",
+                  order_id=record["order_id"], order_value_inr=record["order_value_inr"],
+                  order=record, saved_to=str(path))
+
+    def _t_schedule_callback(self, when_text: str, callback_at: str | None = None,
+                             reason: str = "") -> dict:
+        now = self.clock()
+        when = None
+        if callback_at:
+            try:
+                when = datetime.fromisoformat(callback_at)
+            except ValueError:
+                when = None
+        assumed = False
+        if when is None:
+            when = next_window_start(now, self.store.preference(self.retailer_id).calling_window)
+            if when <= now:
+                when = now.replace(second=0, microsecond=0)
+            assumed = True
+        if when < now:
+            return _r(False, "INVALID_TIME", "That time has already passed; ask when to call back.")
+        self.flags.add("callback")
+        ev = self._event("callback", {"when_text": when_text, "callback_at": when.isoformat(timespec="minutes"),
+                                      "reason": reason, "time_assumed_from_preferred_window": assumed})
+        msg = f"Callback booked for {when:%d %b %H:%M}."
+        if assumed:
+            msg += " The exact time was not clear, so the preferred calling window was used; confirm it."
+        return _r(True, "CALLBACK_SCHEDULED", msg + " Thank them; do not push for an order now.",
+                  callback=ev)
+
+    def _t_log_complaint(self, issue_type: str, description: str, related_sku: str | None = None) -> dict:
+        if issue_type not in COMPLAINT_TYPES:
+            issue_type = "other"
+        self.flags.add("complaint")
+        comp = self._event("complaint", {"issue_type": issue_type, "description": description,
+                                         "related_sku": related_sku})
+        esc = self._event("escalation", {"reason": "complaint", "details": description,
+                                         "urgency": "high", "complaint_id": comp["id"]})
+        self.flags.add("escalated")
+        return _r(True, "COMPLAINT_LOGGED",
+                  "Apologise, say the sales team will contact them about it, then ask whether they "
+                  "still want to place today's order. Do not argue or promise compensation.",
+                  complaint_id=comp["id"], escalation_id=esc["id"])
+
+    def _t_escalate_to_human(self, reason: str, details: str, urgency: str = "normal") -> dict:
+        if reason not in ESCALATION_REASONS:
+            reason = "other"
+        self.flags.add("escalated")
+        ev = self._event("escalation", {"reason": reason, "details": details, "urgency": urgency,
+                                        "identity_verified": self.identity_verified})
+        msg = "A sales representative will call back. Tell the retailer so, and when (within the day)."
+        if reason == "discount_request":
+            msg = ("Do not promise any discount. Say you have noted the request and the sales "
+                   "representative will discuss it. Continue the order at list price only if they want.")
+        return _r(True, "ESCALATED", msg, escalation_id=ev["id"])
+
+    def _t_set_do_not_call(self, reason: str = "") -> dict:
+        self.flags.add("dnc")
+        if self.order.status in (OrderStatus.DRAFT, OrderStatus.READ_BACK):
+            self.order.cancel("retailer asked not to be called")
+        self._event("do_not_call", {"reason": reason, "identity_verified": self.identity_verified})
+        return _r(True, "DO_NOT_CALL_RECORDED",
+                  "Apologise, confirm they will not be called again, and end the call.")
+
+    def _t_log_market_insight(self, insight_type: str, details: str, brand: str | None = None) -> dict:
+        if insight_type not in INSIGHT_TYPES:
+            insight_type = "other"
+        self.flags.add("insight")
+        ev = self._event("market_insight", {"insight_type": insight_type, "details": details, "brand": brand})
+        return _r(True, "INSIGHT_LOGGED", "Thank them for the information; do not force an order.",
+                  insight_id=ev["id"])
+
+    def _t_note_unclear_speech(self, what: str, heard: str = "") -> dict:
+        self.unclear_count += 1
+        self._event("unclear_speech", {"what": what, "heard": heard, "count": self.unclear_count})
+        if self.unclear_count > UNCLEAR_ESCALATE_AFTER:
+            return _r(True, "SUGGEST_HANDOVER",
+                      "Understanding has failed several times. Apologise and offer a call back from a "
+                      "sales representative (escalate_to_human with reason repeated_misunderstanding).",
+                      unclear_count=self.unclear_count)
+        return _r(True, "ASK_AGAIN",
+                  f"Ask them to repeat the {what} slowly, or offer two options to choose from. Do not guess.",
+                  unclear_count=self.unclear_count)
+
+    def _summary_payload(self, outcome: str, summary: str) -> dict:
+        return {"outcome": outcome, "summary": summary, "language": self.language,
+                "identity_verified": self.identity_verified,
+                "started_at": self.started_at.isoformat(timespec="seconds"),
+                "ended_at": self.clock().isoformat(timespec="seconds"),
+                "order_id": self.order.order_id, "order_status": self.order.status.value,
+                "order_value_inr": self.order.total_value_inr if self.order.order_id else 0,
+                "cross_sell_offered": (self.cross_sell_offered or {}).get("sku_id"),
+                "flags": sorted(self.flags), "tool_calls": len(self.log)}
+
+    def _t_end_call(self, outcome: str, summary: str = "") -> dict:
+        if outcome not in CALL_OUTCOMES:
+            return _r(False, "BAD_ARGUMENTS", f"outcome must be one of {CALL_OUTCOMES}")
+        if outcome == "order_placed" and self.order.status != OrderStatus.CONFIRMED:
+            return _r(False, "NO_CONFIRMED_ORDER",
+                      "No order was confirmed. Read back and confirm it, or end with another outcome.")
+        discarded = False
+        if self.order.status in (OrderStatus.DRAFT, OrderStatus.READ_BACK) and self.order.lines:
+            self.order.cancel("call ended before confirmation")
+            discarded = True
+        self.ended, self.outcome = True, outcome
+        self._event("call_summary", self._summary_payload(outcome, summary))
+        msg = "Call ended."
+        if discarded:
+            msg += " The unconfirmed order was discarded; nothing was placed."
+        return _r(True, "CALL_ENDED", msg, outcome=outcome, order_id=self.order.order_id)

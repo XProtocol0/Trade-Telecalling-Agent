@@ -1,0 +1,17 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# Secrets
+.env
+
+# Generated data and outputs
+data/*.db
+data/outputs/
+
+Marico_Synthetic_Data.xlsx
+PLAN.md
+Marico_Candidate_Challenge.pdf 

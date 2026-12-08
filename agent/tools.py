@@ -23,7 +23,8 @@ from agent.context import full_brief, public_brief, render_brief
 from agent.data_loader import DataStore
 from agent.order_state import Order, OrderStatus, Result
 from agent.outcomes import OutcomeStore
-from agent.quantity import QtyStatus, parse_quantity, resolve_units
+from agent.quantity import (MEASURE_FACTORS, QtyStatus, QuantityParse, heard_quantities, mentions_last_order,
+                            parse_quantity, resolve_units)
 from agent.recommender import Recommender
 from agent.scheduler import is_dialable, next_window_start
 from agent.sku_resolver import SkuResolver
@@ -47,16 +48,18 @@ class CallNotAllowed(Exception):
 
 def _q_props() -> dict:
     return {
-        "quantity": {"type": ["number", "string"],
+        # A plain number: some providers reject union types in tool schemas.
+        "quantity": {"type": "number",
                      "description": "The number the retailer said, as digits if possible (e.g. 15). "
                                     "Leave out if they used words only."},
         "unit": {"type": "string",
-                 "description": "Unit word exactly as said, romanised: pieces, pcs, bottle, packet, "
-                                "litre, kg, box, peti, carton, darjan/dozen ... Leave out if none."},
+                 "description": "Unit word as said: pieces, pcs, bottle, packet, litre, kg, box, "
+                                "peti, carton, darjan/dozen ... Leave out if none."},
         "quantity_text": {"type": "string",
-                          "description": "The quantity phrase as said, romanised, e.g. 'dhai darjan', "
-                                         "'pichhli baar jitna', 'thoda zyada', '10 boxes'. Only the "
-                                         "quantity part, not the product name."},
+                          "description": "The quantity phrase exactly as said, in the script it was "
+                                         "said in, e.g. 'ढाई दर्जन', 'dhai darjan', 'पिछली बार जितना', "
+                                         "'thoda zyada', '10 boxes'. Only the quantity part, not the "
+                                         "product name. Always pass it when the retailer said a quantity."},
     }
 
 
@@ -129,8 +132,11 @@ TOOL_SCHEMAS: list[dict] = [
      "description": "Record a callback the retailer asked for or agreed to. Do not push an order.",
      "parameters": {"type": "object", "properties": {
          "when_text": {"type": "string", "description": "As said, e.g. 'after 5 PM', 'kal subah'"},
-         "callback_at": {"type": "string", "description": "ISO datetime if you can work it out, "
-                                                         "e.g. 2026-11-20T17:00"},
+         "callback_at": {"type": "string",
+                         "description": "When to call, as YYYY-MM-DDTHH:MM, worked out from the current "
+                                        "time in your instructions. Always pass it when they mention a "
+                                        "time or day, e.g. 'shaam 6 ke baad' said on 2026-11-20 -> "
+                                        "2026-11-20T18:00."},
          "reason": {"type": "string"}},
          "required": ["when_text"]}},
     {"name": "log_complaint",
@@ -169,7 +175,10 @@ TOOL_SCHEMAS: list[dict] = [
      "description": "End the call with its outcome. An unconfirmed order is discarded.",
      "parameters": {"type": "object", "properties": {
          "outcome": {"type": "string", "enum": CALL_OUTCOMES},
-         "summary": {"type": "string"}},
+         "summary": {"type": "string"},
+         "closing_line": {"type": "string",
+                          "description": "Your last words to the retailer, in their language, if you "
+                                         "have not already said goodbye in this turn."}},
          "required": ["outcome"]}},
 ]
 
@@ -208,6 +217,9 @@ class CallSession:
         self.ended = False
         self.outcome: str | None = None
         self.log: list[dict] = []
+        # What was said on the call, as (speaker, text), speaker "retailer" or "agent". The
+        # conversation loop fills it; None (direct tool use, tests) switches the check off.
+        self.heard: list[tuple[str, str]] | None = None
         self.flags: set[str] = set()   # complaint, escalated, callback, dnc, insight
 
     # ------------------------------------------------------------------ entry point
@@ -290,16 +302,72 @@ class CallSession:
                   "plainly, offer the in-stock alternative once, and accept a no without pressure.",
                   sku_id=sku_id, alternatives=[a.to_dict() for a in alts])
 
+    def _parse_qty(self, quantity: Any, unit: str | None, quantity_text: str | None) -> QuantityParse:
+        """Read the phrase the retailer said and the number the model passed, separately.
+
+        The phrase wins when it says more than a number can (ambiguous, "same as last time",
+        "you decide"). If only one of them is understood, use it. If both are understood but
+        disagree ("બે ડઝન" read as 24, number 12), ask: never pick one silently.
+        """
+        text = parse_quantity(quantity_text, None, self.language) if quantity_text else None
+        if text is not None and text.status == QtyStatus.OK and text.unit is None and unit:
+            text = parse_quantity(quantity_text, unit, self.language)   # "10" + "box"
+        num = parse_quantity(quantity, unit, self.language) if quantity is not None else None
+        if text is None:
+            return num or parse_quantity(None, unit, self.language)
+        if num is None or text.status not in (QtyStatus.OK, QtyStatus.UNPARSED):
+            return text
+        if text.status == QtyStatus.UNPARSED:
+            return num if num.status == QtyStatus.OK else text
+        if num.status == QtyStatus.OK and num.value != text.value:
+            bare = parse_quantity(quantity, None, self.language)
+            if bare.status == QtyStatus.OK and bare.value == text.value:
+                return text     # "ಎರಡು dozen" with quantity 24, unit dozen: the model already converted
+            return QuantityParse(QtyStatus.AMBIGUOUS, text=f"{quantity_text} / {quantity:g} {unit or ''}".strip(),
+                                 reason=(f"the phrase '{quantity_text}' means {text.value:g} but the number "
+                                         f"given was {num.value:g}; ask which exact quantity"))
+        return text
+
+    def note_speech(self, speaker: str, text: str) -> None:
+        if self.heard is None:
+            self.heard = []
+        self.heard.append((speaker, text))
+
+    def _unheard_quantity(self, parse: QuantityParse, qty_units: int) -> str | None:
+        """Refuse a quantity nobody said. It must come from the retailer's last 3 turns, or from
+        the agent line they were answering (an offer they agreed to). "Same as last time" must
+        have been said by the retailer. Returns a message to ask with, or None if it was said."""
+        if self.heard is None:
+            return None
+        last_retailer = max((i for i, (who, _) in enumerate(self.heard) if who == "retailer"), default=-1)
+        retailer = [t for who, t in self.heard[:last_retailer + 1] if who == "retailer"][-3:]
+        agent = [t for who, t in self.heard[:last_retailer] if who == "agent"][-1:]
+        if parse.status == QtyStatus.SAME_AS_LAST:
+            if any(mentions_last_order(t) for t in retailer):
+                return None
+            return "The retailer did not ask for the same as last time. Ask how many they want."
+        heard: set[tuple[float, str]] = set()
+        for t in retailer + agent:
+            heard |= heard_quantities(t, self.language)
+        if parse.status == QtyStatus.RELATIVE_DELTA:
+            if any(mentions_last_order(t) for t in retailer) and (abs(parse.value), "count") in heard:
+                return None
+        elif parse.unit in MEASURE_FACTORS:
+            kind, factor = MEASURE_FACTORS[parse.unit]
+            total = parse.value * factor
+            if any(k in MEASURE_FACTORS and MEASURE_FACTORS[k][0] == kind
+                   and abs(v * MEASURE_FACTORS[k][1] - total) < 1e-9 for v, k in heard):
+                return None
+        elif (parse.value, "count") in heard or (qty_units, "count") in heard:
+            return None
+        said = parse.text or (f"{parse.value:g}" if parse.value is not None else "?")
+        return (f"Nobody on the call said '{said}' for this item. Do not use a number the retailer "
+                "did not say: ask them how many they want.")
+
     def _quantity(self, sku_id: str, quantity: Any, unit: str | None, quantity_text: str | None,
                   parse=None) -> tuple[int | None, dict | None, dict]:
         p = self.store.product(sku_id)
-        parse = parse or parse_quantity(quantity_text if quantity_text else quantity, unit, self.language)
-        if (parse.status in (QtyStatus.AMBIGUOUS, QtyStatus.UNPARSED)
-                and quantity_text and quantity is not None):
-            # model passed both; trust the explicit number if the phrase was unclear
-            alt = parse_quantity(quantity, unit, self.language)
-            if alt.status == QtyStatus.OK:
-                parse = alt
+        parse = parse or self._parse_qty(quantity, unit, quantity_text)
         h = self.store.history_row(self.retailer_id, sku_id)
         res = resolve_units(parse, p.measure, p.selling_unit, h.last_qty if h else None)
         meta = {"heard": parse.text, "interpreted_as": parse.status.value,
@@ -311,6 +379,10 @@ class CallSession:
                 extra = {"proposal_qty": q, "proposal_reason": why}
             return None, _r(False, "NEEDS_CLARIFICATION", res.message, clarify=res.needs,
                             sku_id=sku_id, **extra, **meta), meta
+        unheard = self._unheard_quantity(parse, res.qty_units)
+        if unheard:
+            return None, _r(False, "NEEDS_CLARIFICATION", unheard, clarify="exact_quantity",
+                            sku_id=sku_id, **meta), meta
         return res.qty_units, None, {**meta, "conversion": res.message}
 
     # ------------------------------------------------------------------ tools
@@ -360,6 +432,9 @@ class CallSession:
             return _r(False, "ALREADY_OFFERED", "A suggestion was already made in this call; do not push another.")
         if not self.order.lines:
             return _r(False, "TOO_EARLY", "Capture the main order first, then make one suggestion.")
+        if self.order.status != OrderStatus.DRAFT:
+            return _r(False, "NOT_NOW", f"The order is already {self.order.status.value.lower().replace('_', ' ')}; "
+                      "do not suggest more items now. Suggestions come before the read-back.")
         if self.flags & {"complaint", "escalated", "callback"}:
             return _r(False, "NOT_APPROPRIATE", "The retailer has raised an issue or is short of time; skip the cross-sell.")
         xs = self.rec.cross_sell(self.retailer_id, exclude=set(self.order.lines))
@@ -375,7 +450,7 @@ class CallSession:
                     source: str = "requested") -> dict:
         if source not in LINE_SOURCES:
             source = "requested"
-        parse = parse_quantity(quantity_text if quantity_text else quantity, unit, self.language)
+        parse = self._parse_qty(quantity, unit, quantity_text)
         qunit = parse.unit if parse.unit in ("l", "ml", "g", "kg") else None
         sku, err = self._resolve_sku(product_mention, sku_id, quantity_unit=qunit, pack_hint=parse.pack_hint)
         if err:
@@ -469,6 +544,12 @@ class CallSession:
             except ValueError:
                 when = None
         assumed = False
+        if when is None and any(ch.isdigit() for ch in when_text or ""):
+            # They gave a time; never replace it with the calling window without saying so.
+            return _r(False, "NEED_CALLBACK_AT",
+                      f"They said '{when_text}'. Call schedule_callback again with callback_at as "
+                      f"YYYY-MM-DDTHH:MM, worked out from the current time ({now:%Y-%m-%d %H:%M}); "
+                      "for example 'after 6 in the evening' today is 18:00 today.")
         if when is None:
             when = next_window_start(now, self.store.preference(self.retailer_id).calling_window)
             if when <= now:
@@ -549,7 +630,7 @@ class CallSession:
                 "cross_sell_offered": (self.cross_sell_offered or {}).get("sku_id"),
                 "flags": sorted(self.flags), "tool_calls": len(self.log)}
 
-    def _t_end_call(self, outcome: str, summary: str = "") -> dict:
+    def _t_end_call(self, outcome: str, summary: str = "", closing_line: str = "") -> dict:
         if outcome not in CALL_OUTCOMES:
             return _r(False, "BAD_ARGUMENTS", f"outcome must be one of {CALL_OUTCOMES}")
         if outcome == "order_placed" and self.order.status != OrderStatus.CONFIRMED:

@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass, field
 
 from agent.data_loader import DataStore, Product
+from agent.quantity import MEASURE_FACTORS, QtyStatus, parse_quantity
 from agent.quantity import normalise_text as _normalise
 
 BRAND_ALIASES = {
@@ -130,7 +131,12 @@ def _detect_size(text: str) -> tuple[str, float] | None:
     if m:
         kind, factor = _FACTOR[m.group(2)]
         return kind, float(m.group(1)) * factor
-    return None
+    # Number words, as speech-to-text often writes them: "five hundred milliliter", "दस लीटर"
+    q = parse_quantity(text)
+    if q.status == QtyStatus.OK and q.unit in MEASURE_FACTORS:
+        kind, factor = MEASURE_FACTORS[q.unit]
+        return kind, q.value * factor
+    return q.pack_hint
 
 
 def _size_label(p: Product) -> str:

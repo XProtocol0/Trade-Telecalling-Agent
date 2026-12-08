@@ -256,3 +256,70 @@ def test_end_call_cannot_claim_unconfirmed_order(call):
     s = call("R003")
     run(s, "add_item", product_mention="Parachute 500 ml", quantity=10)
     assert run(s, "end_call", outcome="order_placed")["code"] == "NO_CONFIRMED_ORDER"
+
+
+# --- quantity phrase and number passed together (seen in the Phase 2 model run) ------------
+
+def test_phrase_unknown_number_known_uses_number(call):
+    # model mis-romanised "दोन" but passed the right number
+    s = call()
+    r = run(s, "add_item", product_mention="Parachute 500 ml", sku_id="P001",
+            quantity=24, unit="pieces", quantity_text="doha darjan")
+    assert r["ok"] and s.order.lines["P001"].qty_units == 24
+
+
+def test_native_phrase_with_unit_is_not_counted_twice(call):
+    s = call(language="Gujarati")
+    r = run(s, "add_item", product_mention="Parachute 500 ml", sku_id="P001",
+            quantity=2, unit="darjan", quantity_text="બે ડઝન")
+    assert r["ok"] and s.order.lines["P001"].qty_units == 24
+
+
+def test_ambiguous_phrase_wins_over_number(call):
+    s = call()
+    r = run(s, "add_item", product_mention="Parachute 500 ml", sku_id="P001",
+            quantity=12, quantity_text="ek-do darjan")
+    assert r["code"] == "NEEDS_CLARIFICATION" and "P001" not in s.order.lines
+
+
+def test_phrase_and_number_disagree_asks(call):
+    s = call()
+    r = run(s, "add_item", product_mention="Parachute 500 ml", sku_id="P001",
+            quantity=12, quantity_text="दो दर्जन")
+    assert r["code"] == "NEEDS_CLARIFICATION" and "P001" not in s.order.lines
+
+
+def test_native_same_as_last_uses_history(call, store):
+    s = call()
+    r = run(s, "add_item", product_mention="Parachute 500 ml", sku_id="P001",
+            quantity_text="पिछली बार जितना")
+    assert r["ok"] and s.order.lines["P001"].qty_units == store.history_row("R003", "P001").last_qty
+
+
+def test_no_cross_sell_after_read_back_or_confirmation(call):
+    s = call()
+    run(s, "add_item", product_mention="Parachute 500 ml", sku_id="P001", quantity=10)
+    assert run(s, "read_back_order")["ok"]
+    assert run(s, "get_cross_sell")["code"] == "NOT_NOW"
+    confirm_order(s)
+    assert run(s, "get_cross_sell")["code"] == "NOT_NOW"
+
+
+def test_callback_time_said_but_not_worked_out_is_not_guessed(call, outcomes):
+    s = call()
+    r = run(s, "schedule_callback", when_text="शाम 6 बजे के बाद")
+    assert r["code"] == "NEED_CALLBACK_AT" and not outcomes.events("callback")
+    r = run(s, "schedule_callback", when_text="शाम 6 बजे के बाद", callback_at="2026-11-20T18:00")
+    assert r["ok"] and outcomes.events("callback")[0]["callback_at"] == "2026-11-20T18:00"
+
+
+def test_callback_without_any_time_uses_window(call):
+    r = run(call(), "schedule_callback", when_text="baad mein")
+    assert r["ok"] and r["callback"]["time_assumed_from_preferred_window"]
+
+
+def test_model_converted_dozen_is_accepted(call):
+    s = call(language="Kannada")
+    r = run(s, "add_item", product_mention="Parachute 500 ml", sku_id="P001",
+            quantity=24, unit="dozen", quantity_text="ಎರಡು dozen")
+    assert r["ok"] and s.order.lines["P001"].qty_units == 24

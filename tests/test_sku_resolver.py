@@ -59,3 +59,10 @@ def test_not_found(resolver):
 
 def test_pack_hint_from_quantity_phrase(resolver):
     assert resolver.resolve("Parachute", pack_hint=("volume", 500.0)).sku_id == "P001"
+
+
+def test_size_in_words_as_speech_to_text_writes_it(store):
+    # Saaras writes "500 ml" spoken in English as "five hundred milliliter"
+    from agent.sku_resolver import SkuResolver
+    r = SkuResolver(store).resolve("Parachute five hundred milliliter")
+    assert r.status == "resolved" and r.sku_id == "P001"

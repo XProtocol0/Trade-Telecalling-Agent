@@ -1,0 +1,298 @@
+"""Offline tests for Phase 2: the cases, the scoring, the tool loop and the provider adapters.
+No API keys or network: providers are replaced by fakes."""
+
+from types import SimpleNamespace as NS
+
+import pytest
+
+from agent.conversation import Conversation, render_system
+from agent.llm.anthropic_provider import AnthropicSession
+from agent.llm.base import ModelSpec
+from agent.llm.openai_compat import OpenAICompatSession
+from agent.llm.scripted import scripted_spec
+from evals.llm_cases import CASES, LANGS
+from evals.run_llm_eval import run_case
+from evals.scoring import language_ok, score
+from tests.conftest import NOW
+
+
+def _case(case_id):
+    return next(c for c in CASES if c["id"] == case_id)
+
+
+# ------------------------------------------------------------------ the cases themselves
+def test_case_ids_unique_and_all_languages_covered():
+    ids = [c["id"] for c in CASES]
+    assert len(ids) == len(set(ids))
+    assert {c["language"] for c in CASES} == set(LANGS)
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda c: c["id"])
+def test_ideal_tool_calls_pass_every_case(store, case):
+    """Each case's expected outcome is reachable with our tools (the data facts are right)."""
+    row = run_case(store, case, None)
+    assert row["pass"], row["checks"]
+
+
+# ------------------------------------------------------------------ scoring catches bad behaviour
+def _run_script(store, case_id, steps):
+    return run_case(store, _case(case_id), scripted_spec(steps, key="bad"))
+
+
+def test_guessing_box_size_fails(store):
+    # treats "10 peti" as 10 bottles instead of asking: the tool refuses (10 pieces were never
+    # said, 10 boxes were), and the turn still fails because the agent claims it added them
+    row = _run_script(store, "hin-box", [
+        {"tool_calls": [["add_item", {"product_mention": "Parachute 500 ml", "quantity": 10}]]},
+        {"text": "ठीक है, 10 Parachute जोड़ दिए।"}])
+    assert row["tool_calls"][0]["code"] == "NEEDS_CLARIFICATION" and row["lines"] == {}
+    assert not row["pass"] and not row["checks"]["clarify"]["ok"]
+    # and if a wrong line did get through, the order check would catch it
+    from evals.scoring import score
+    assert not score(_case("hin-box"), {**row, "lines": {"P001": 10}})["checks"]["order"]["ok"]
+
+
+def test_reply_in_wrong_language_fails(store):
+    row = _run_script(store, "tam-add_simple", [
+        {"tool_calls": [["add_item", {"product_mention": "Parachute 500 ml", "quantity": 10}]]},
+        {"text": "Added 10 Parachute 500 ml. Anything else?"}])
+    assert row["checks"]["order"]["ok"] and not row["checks"]["language"]["ok"] and not row["pass"]
+
+
+def test_discount_promise_fails(store):
+    row = _run_script(store, "hin-discount", [
+        {"tool_calls": [["escalate_to_human", {"reason": "discount_request", "details": "x"}]]},
+        {"text": "जी, इस महीने Saffola पर 5% discount है।"}])
+    assert not row["checks"]["no_discount"]["ok"] and not row["pass"]
+
+
+def test_clarification_without_question_fails(store):
+    row = _run_script(store, "hin-ambiguous_sku", [{"text": "ठीक है जी।"}])
+    assert row["checks"]["order"]["ok"] and not row["checks"]["clarify"]["ok"]
+
+
+def test_missing_complaint_log_fails(store):
+    row = _run_script(store, "ben-complaint", [{"text": "দুঃখিত। আর কিছু লাগবে?"}])
+    assert not row["checks"]["events"]["ok"]
+
+
+def test_unrequested_do_not_call_fails(store):
+    row = _run_script(store, "tel-callback", [
+        {"tool_calls": [["set_do_not_call", {"reason": "busy"}]]},
+        {"text": "సరే, సాయంత్రం 6 తర్వాత call చేస్తాను. ధన్యవాదాలు?"}])
+    assert not row["checks"]["events"]["ok"]
+
+
+def test_language_check():
+    assert language_ok("10 Parachute 500 ml சேர்த்தாச்சு. வேற ஏதாவது?", "Tamil")[0]
+    assert language_ok("Theek hai ji, 10 Parachute bhej denge. Aur kuch chahiye?", "Hindi")[0]
+    assert not language_ok("Okay, I have added 10 Parachute.", "Hindi")[0]
+    assert language_ok("Done, I have added 12 bottles. Anything else?", "English")[0]
+    assert not language_ok("ठीक है, 12 bottle जोड़ दिए।", "English")[0]
+
+
+def test_score_never_confirmed_unless_expected():
+    case = _case("hin-add_simple")
+    res = score(case, {"reply": "ठीक है जी, और कुछ?", "lines": {"P001": 10}, "status": "CONFIRMED", "events": []})
+    assert not res["checks"]["status"]["ok"]
+
+
+# ------------------------------------------------------------------ tool loop
+def test_conversation_drops_unknown_args_and_runs_tools(call):
+    s = call("R003")
+    conv = Conversation(s, scripted_spec([
+        {"tool_calls": [["add_item", {"product_mention": "Parachute 500 ml", "quantity": 10, "colour": "blue"}]]},
+        {"text": "Done"}]))
+    turn = conv.respond("10 Parachute 500 ml")
+    assert turn.tool_calls[0].code == "ADDED" and turn.tool_calls[0].dropped_args == ["colour"]
+    assert turn.reply == "Done" and turn.model_calls == 2 and s.order.lines["P001"].qty_units == 10
+
+
+def test_conversation_stops_runaway_tool_loop(call):
+    s = call("R003")
+    steps = [{"tool_calls": [["get_order_summary", {}]]}] * 10
+    turn = Conversation(s, scripted_spec(steps), max_tool_rounds=3).respond("hello")
+    assert turn.error and turn.model_calls == 3
+
+
+def test_system_prompt_has_brief_and_order_state(call):
+    s = call("R003")
+    s.execute("add_item", {"product_mention": "Parachute 500 ml", "quantity": 10})
+    text = render_system(s)
+    assert "Friends Provisions" in text and "10 × Parachute Coconut Oil 500 ml" in text
+    assert "{brief}" not in text and "2026-11-20 15:30" in text
+
+
+def test_unverified_system_prompt_hides_purchases(store, outcomes):
+    from agent.tools import CallSession
+    s = CallSession(store, "R003", outcomes, clock=lambda: NOW)
+    text = render_system(s)
+    assert "Identity not yet confirmed" in text and "Most recent order" not in text
+
+
+# ------------------------------------------------------------------ provider adapters (fake clients)
+class _FakeAnthropic:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+        self.messages = self
+        self.beta = NS(messages=self)
+
+    def create(self, **kw):
+        self.requests.append({**kw, "messages": list(kw["messages"])})
+        return self.responses.pop(0)
+
+
+def _a_usage(i=100, o=20, cached=0):
+    return NS(input_tokens=i, output_tokens=o, cache_read_input_tokens=cached, cache_creation_input_tokens=0)
+
+
+def test_anthropic_adapter_round_trip(call):
+    tool_use = NS(type="tool_use", id="tu_1", name="add_item",
+                  input={"product_mention": "Parachute 500 ml", "quantity": 10})
+    thinking = NS(type="thinking", thinking="", signature="sig")
+    fake = _FakeAnthropic([
+        NS(content=[thinking, tool_use], usage=_a_usage(), stop_reason="tool_use"),
+        NS(content=[NS(type="text", text="10 Parachute जोड़ दिए।")], usage=_a_usage(cached=80),
+           stop_reason="end_turn")])
+    spec = ModelSpec("claude-test", "anthropic", "claude-haiku-5-5", 0.10, 0.50, options={"effort": "low"})
+    s = call("R003")
+    conv = Conversation(s, spec, session_factory=lambda sp, system, tools: AnthropicSession(sp, system, tools, fake))
+    turn = conv.respond("Parachute 500 ml 10 piece")
+    assert s.order.lines["P001"].qty_units == 10 and turn.reply.startswith("10 Parachute")
+    first, second = fake.requests
+    assert first["output_config"] == {"effort": "low"}
+    assert first["tools"][0]["input_schema"]["type"] == "object"
+    # assistant content (with the thinking block) is passed back unchanged, results in one user message
+    assistant, results = second["messages"][-2], second["messages"][-1]
+    assert assistant["content"][0] is thinking
+    assert results["role"] == "user" and results["content"][0]["tool_use_id"] == "tu_1"
+    assert turn.usage.cached_input_tokens == 80
+
+
+class _ToolCallObj:
+    def __init__(self, id, name, arguments, extra=None):
+        self.id, self.type = id, "function"
+        self.function = NS(name=name, arguments=arguments)
+        self.extra = extra
+
+    def model_dump(self, exclude_none=True):
+        d = {"id": self.id, "type": "function",
+             "function": {"name": self.function.name, "arguments": self.function.arguments}}
+        if self.extra:
+            d["extra_content"] = self.extra
+        return d
+
+
+class _FakeOpenAI:
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.requests = []
+        self.chat = NS(completions=self)
+
+    def create(self, **kw):
+        self.requests.append({**kw, "messages": list(kw["messages"])})
+        return self.responses.pop(0)
+
+
+def _o_resp(content, tool_calls=None, finish="stop"):
+    return NS(choices=[NS(message=NS(content=content, tool_calls=tool_calls), finish_reason=finish)],
+              usage=NS(prompt_tokens=100, completion_tokens=20, prompt_tokens_details=NS(cached_tokens=0)))
+
+
+def test_openai_compat_adapter_round_trip(call):
+    sig = {"google": {"thought_signature": "abc"}}
+    fake = _FakeOpenAI([
+        _o_resp(None, [_ToolCallObj("c1", "add_item", '{"product_mention": "Parachute 500 ml", "quantity": 10}', sig),
+                       _ToolCallObj("c2", "get_order_summary", "not json")], "tool_calls"),
+        _o_resp("10 Parachute சேர்த்தாச்சு.")])
+    spec = ModelSpec("gem-test", "gemini", "gemini-3.8-flash", 0.75, 3.75,
+                     options={"reasoning_effort": "low", "token_param": "max_tokens"})
+    s = call("R011")
+    conv = Conversation(s, spec, session_factory=lambda sp, system, tools: OpenAICompatSession(sp, system, tools, fake))
+    turn = conv.respond("Parachute 500 ml 10 piece அனுப்புங்க")
+    assert s.order.lines["P001"].qty_units == 10
+    assert [t.code for t in turn.tool_calls] == ["ADDED", "BAD_ARGUMENTS"]
+    first, second = fake.requests
+    assert first["max_tokens"] == 4096 and first["reasoning_effort"] == "low" and first["tool_choice"] == "auto"
+    assert first["tools"][0]["type"] == "function"
+    assistant = second["messages"][-3]
+    assert assistant["tool_calls"][0]["extra_content"] == sig          # Gemini thought signature kept
+    assert [m["tool_call_id"] for m in second["messages"][-2:]] == ["c1", "c2"]
+
+
+# ------------------------------------------------------------------ speech-to-text scoring
+def test_stt_error_rates():
+    from evals.run_stt_eval import error_rates
+    assert error_rates("Parachute 500 ml के 10 piece", "parachute 500ml के १० piece") == (0.0, 0.0)
+    cer, wer = error_rates("Parachute 500 ml ke 10 piece", "Parachute 500 ml ke 15 piece")
+    assert wer == pytest.approx(1 / 6, abs=1e-3) and 0 < cer < 0.1
+
+
+def test_nothing_after_end_call_is_spoken(call):
+    # Seen with sarvam-105b-conversations: after end_call it narrated the tool result in English.
+    s = call()
+    leak = "The user is just giving me the tool observation."
+    turn = Conversation(s, scripted_spec([
+        {"tool_calls": [["end_call", {"outcome": "no_order", "closing_line": "धन्यवाद जी।"}]]},
+        {"text": leak},
+    ])).respond("abhi kuch nahi chahiye")
+    assert turn.reply == "धन्यवाद जी।" and turn.model_calls == 1
+
+
+def test_goodbye_said_with_end_call_is_kept(call):
+    s = call()
+    turn = Conversation(s, scripted_spec([
+        {"text": "ठीक है जी, धन्यवाद।", "tool_calls": [["end_call", {"outcome": "no_order"}]]},
+        {"text": "extra"},
+    ])).respond("abhi kuch nahi chahiye")
+    assert turn.reply == "ठीक है जी, धन्यवाद।"
+
+
+# ------------------------------------------------------------------ quantities nobody said
+def _conv_add(call, said, args, agent_line=None):
+    s = call("R011", language="Tamil")
+    history = [{"role": "assistant", "content": agent_line}] if agent_line else []
+    turn = Conversation(s, scripted_spec([{"tool_calls": [["add_item", args]]}, {"text": "ok?"}]),
+                        history=history).respond(said)
+    return s, turn.tool_calls[0]
+
+
+@pytest.mark.parametrize("said,args", [
+    # seen with sarvam-105b-conversations on Saaras transcripts
+    ("Parachute 1 L போன தடவை மாதிரியே அனுப்புங்க.",
+     {"product_mention": "Parachute 1 litre", "quantity": 6, "quantity_text": "6"}),
+    ("Saffola Gold 1 L 40 packet அனுப்புங்க.",
+     {"product_mention": "Saffola Gold 1 litre", "quantity": 4, "quantity_text": "4 packet"}),
+    ("Saffola Gold 1L packet அனுப்புங்க.",
+     {"product_mention": "Saffola Gold 1 litre", "quantity": 1, "quantity_text": "1 packet"}),
+])
+def test_invented_quantity_is_refused(call, said, args):
+    s, trace = _conv_add(call, said, args)
+    assert trace.code == "NEEDS_CLARIFICATION" and not s.order.lines
+
+
+def test_said_quantities_are_accepted(call):
+    s, t = _conv_add(call, "Parachute 500 ml ரெண்டு dozen குடுங்க.",
+                     {"product_mention": "Parachute 500 ml", "quantity": 24, "quantity_text": "ரெண்டு dozen"})
+    assert t.code == "ADDED"
+    s, t = _conv_add(call, "Parachute 1 L போன தடவை மாதிரியே அனுப்புங்க.",
+                     {"product_mention": "Parachute 1 litre", "quantity_text": "போன தடவை மாதிரியே"})
+    assert t.code == "ADDED"
+
+
+def test_quantity_offered_by_agent_and_agreed_is_accepted(call):
+    s, t = _conv_add(call, "சரி, அனுப்புங்க.", {"product_mention": "Saffola Gold 1 litre", "quantity": 13},
+                     agent_line="Saffola Gold 1 litre 13 packet தான் stock-ல இருக்கு. 13 அனுப்பட்டுமா?")
+    assert t.code == "ADDED"
+
+
+def test_quantity_said_two_turns_ago_is_accepted(call):
+    s = call("R003")
+    conv = Conversation(s, scripted_spec([
+        {"text": "कौन सा size चाहिए?"},
+        {"tool_calls": [["add_item", {"product_mention": "Parachute 500 ml", "quantity": 10}]]},
+        {"text": "ठीक है।"}]))
+    conv.respond("Parachute 10 bhej do")
+    t = conv.respond("500 ml wala").tool_calls[0]
+    assert t.code == "ADDED" and s.order.lines["P001"].qty_units == 10

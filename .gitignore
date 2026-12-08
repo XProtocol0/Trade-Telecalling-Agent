@@ -11,6 +11,8 @@ __pycache__/
 # Generated data and outputs
 data/*.db
 data/outputs/
+evals/results/
+evals/audio/tts/
 
 Marico_Synthetic_Data.xlsx
 PLAN.md

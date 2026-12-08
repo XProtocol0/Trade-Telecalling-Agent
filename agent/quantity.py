@@ -14,8 +14,8 @@ code-mix layer); the other nine languages are used when the retailer's language 
 [ASSUMPTION] The lexicons for Odia, Assamese, Bengali, Kannada, Malayalam, Telugu, Tamil,
 Marathi and Gujarati are best-effort and need a native-speaker review. Words that mean
 different numbers in different languages (for example "adhi": Hindi 0.5, Gujarati 2.5) are
-only used when the language is known. For native-script words, the LLM is told to pass
-digits; native-script digits (२, ௫, ...) are converted here.
+only used when the language is known. Native-script words ("ढाई दर्जन", "બે ડઝન") come from
+agent/quantity_native.py; native-script digits (२, ௫, ...) are converted here.
 """
 
 from __future__ import annotations
@@ -24,6 +24,8 @@ import re
 import unicodedata
 from dataclasses import dataclass, field
 from enum import Enum
+
+from agent import quantity_native as _native
 
 # --------------------------------------------------------------------------- lexicons
 
@@ -130,6 +132,10 @@ MEASURE_FACTORS = {"ml": ("volume", 1), "l": ("volume", 1000), "g": ("weight", 1
                    "kg": ("weight", 1000)}
 
 RANGE_WORDS = {"or", "ya", "to", "se", "athva", "athava", "illa", "ledu", "naa", "-"}
+# Words that may sit next to a quantity without being part of it. Any other unknown word
+# directly before "dozen" / "hundred" means we did not understand the number, so we ask.
+FILLER_WORDS = {"ke", "ka", "ki", "of", "x", "a", "an", "just", "only", "sirf", "bas", "hi",
+                "total", "kul", "aur", "and", "wala", "wale", "waali", "vala", "vale"}
 APPROX_WORDS = {"lagbhag", "around", "about", "approx", "approximately", "takriban",
                 "kareeb", "karib", "roughly", "almost", "sumaar"}
 VAGUE_WORDS = {"kuch", "thoda", "thode", "thodi", "few", "some", "kaafi", "kafi", "bahut",
@@ -154,6 +160,35 @@ LAST_MARKERS = {"last", "pichhli", "pichli", "pichhla", "pichla", "pichhle", "pi
 MORE_WORDS = {"zyada", "jyada", "jada", "adhik", "more", "extra", "badha", "badhakar",
               "badhake", "increase", "aur", "adhika", "jasti", "vadhare"}
 LESS_WORDS = {"kam", "less", "fewer", "ghata", "ghatake", "reduce", "kami", "korai"}
+
+
+_NUKTA = dict.fromkeys(map(ord, "\u093c\u09bc\u0a3c\u0abc\u0b3c\u0cbc"), None)
+
+
+def _script_key(word: str) -> str:
+    """NFC and no nukta signs, so "ढ़" (one code point or two) and "ढ" look the same."""
+    return unicodedata.normalize("NFC", word).translate(_NUKTA).lower()
+
+
+def _add_native() -> None:
+    for lang, words in _native.NUMBERS.items():
+        target = HINDI if lang == "Hindi" else LANGUAGE_NUMBERS[lang]
+        target.update({_script_key(w): v for w, v in words.items()})
+    DOZEN.update(map(_script_key, _native.DOZEN))
+    HUNDRED.update(map(_script_key, _native.HUNDRED))
+    THOUSAND.update(map(_script_key, _native.THOUSAND))
+    STANDALONE_HUNDRED.update({_script_key(w): v for w, v in _native.STANDALONE_HUNDRED.items()})
+    HUNDRED.update(map(_script_key, _native.STANDALONE_HUNDRED))
+    PREFIX.update({_script_key(w): v for w, v in _native.PREFIX.items()})
+    for canon, words in _native.UNITS.items():
+        UNIT_WORDS.update({_script_key(w): canon for w in words})
+    for target, words in ((LAST_MARKERS, _native.LAST_MARKERS), (MORE_WORDS, _native.MORE_WORDS),
+                          (LESS_WORDS, _native.LESS_WORDS), (VAGUE_WORDS, _native.VAGUE_WORDS),
+                          (RANGE_WORDS, _native.RANGE_WORDS)):
+        target.update(map(_script_key, words))
+
+
+_add_native()
 
 
 def _build_merged() -> dict[str, float]:
@@ -220,9 +255,10 @@ def normalise_text(text: str) -> str:
             except (TypeError, ValueError):
                 pass
         chars.append(ch)
-    t = "".join(chars).lower()
+    t = _script_key("".join(chars))
     t = re.sub(r"(?<=\d),(?=\d{3})", "", t)        # 1,000 -> 1000
     t = re.sub(r"(?<=\d)\s*-\s*(?=\d)", " - ", t)     # 10-12 -> 10 - 12
+    t = re.sub(r"(?<=[^\W\d_])-(?=[^\W\d_])", " - ", t)  # ek-do -> ek - do (a range)
     t = _DIGIT_WORD_SPLIT.sub(" ", t)                 # 10pcs -> 10 pcs, 500ml -> 500 ml
     # Drop punctuation/symbols but keep letters, combining vowel marks (matras) and digits,
     # so native-script words like "पैराशूट" survive intact.
@@ -274,11 +310,14 @@ def parse_quantity(text: str | int | float | None, unit: str | None = None,
     has_more = has_less = has_last = False
     pending_prefix = 0.0
     current: _Num | None = None
+    prev_unknown: str | None = None      # the previous token, if we did not recognise it
+    unknown_number: str | None = None    # "doha darjan": an unknown word used as a number
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         nxt = tokens[i + 1] if i + 1 < len(tokens) else None
         val: float | None = None
+        unknown_here, prev_unknown = prev_unknown, None
         # A word that is both a unit and a number ("tin": a tin, or Bengali 3) is a unit
         # when it directly follows a number: "ek tin" = one tin.
         if tok in UNIT_WORDS and current is not None and current.unit is None:
@@ -292,6 +331,12 @@ def parse_quantity(text: str | int | float | None, unit: str | None = None,
             pending_prefix = PREFIX[tok]
             i += 1
             continue
+        elif tok in PREFIX and nxt is not None and (nxt in DOZEN or nxt in HUNDRED or nxt in THOUSAND):
+            # "sawa darjan" = 1.25 dozen = 15, "paune sau" = 75: the prefix applies to one
+            current = _Num(1.0 + PREFIX[tok])
+            nums.append(current)
+            i += 1
+            continue
         elif tok in STANDALONE_HUNDRED and current is None:
             val = STANDALONE_HUNDRED[tok]
         elif tok in HUNDRED or tok in THOUSAND:
@@ -299,6 +344,8 @@ def parse_quantity(text: str | int | float | None, unit: str | None = None,
             if tok in _LANG_ONLY and language != "Gujarati":
                 i += 1
                 continue
+            if current is None and unknown_here:
+                unknown_number = unknown_number or f"{unknown_here} {tok}"
             if current is not None:
                 current.value *= mult
             else:
@@ -307,6 +354,8 @@ def parse_quantity(text: str | int | float | None, unit: str | None = None,
             i += 1
             continue
         elif tok in DOZEN:
+            if current is None and unknown_here:
+                unknown_number = unknown_number or f"{unknown_here} {tok}"
             if current is not None and not current.dozen:
                 current.value *= 12
             else:
@@ -359,6 +408,9 @@ def parse_quantity(text: str | int | float | None, unit: str | None = None,
             has_less = True
         if tok in LAST_MARKERS:
             has_last = True
+        if not (tok in RANGE_WORDS or tok in APPROX_WORDS or tok in VAGUE_WORDS or tok in MORE_WORDS
+                or tok in LESS_WORDS or tok in LAST_MARKERS or tok in FILLER_WORDS):
+            prev_unknown = tok
         # a non-number word ends the current number group (connectors like "ke" do not)
         if tok not in {"ke", "ka", "ki", "of", "x"}:
             current = None
@@ -366,6 +418,11 @@ def parse_quantity(text: str | int | float | None, unit: str | None = None,
 
     if result.unit and nums and nums[0].unit is None:
         nums[0].unit, nums[0].unit_word = result.unit, result.unit_word
+
+    if unknown_number:
+        result.reason = (f"did not understand the number in '{unknown_number}'; "
+                         "ask the retailer to repeat the quantity")
+        return result
 
     same_phrase = any(f" {p} " in padded or norm == p for p in SAME_PHRASES) or norm in {"same", "wahi", "vahi"}
 
@@ -403,7 +460,11 @@ def parse_quantity(text: str | int | float | None, unit: str | None = None,
 
     if len(nums) > 1 or has_range:
         result.status = QtyStatus.AMBIGUOUS
-        result.reason = ("heard more than one number (" + ", ".join(f"{n.value:g}" for n in nums) +
+        values = [n.value for n in nums]
+        if nums[-1].dozen:
+            # "ek do darjan" = one or two dozen: the trailing dozen applies to the bare numbers
+            values = [v * 12 if (n.unit is None and not n.dozen) else v for n, v in zip(nums, values)]
+        result.reason = ("heard more than one number (" + " or ".join(f"{v:g}" for v in values) +
                          "); ask which exact quantity")
         return result
     if has_vague and not result.approximate:
@@ -417,6 +478,47 @@ def parse_quantity(text: str | int | float | None, unit: str | None = None,
     result.unit_word = n.unit_word or result.unit_word
     result.reason = "dozen counted as 12" if n.dozen else ""
     return result
+
+
+# --------------------------------------------------------------------------- what was said
+
+
+_GIVE = {"do", "दो"}
+_VERB_STEMS = {"bhej", "bhij", "bhijwa", "kar", "de", "rakh", "likh", "daal", "dal", "bata", "dikha",
+               "pahuncha", "bhejva", "bhejwa", "manga", "mangwa", "chala", "भेज", "कर", "दे", "रख", "लिख",
+               "डाल", "बता", "दिखा", "पहुंचा", "मंगा", "मंगवा", "भिजवा"}
+
+
+def heard_quantities(text: str, language: str | None = None) -> set[tuple[float, str]]:
+    """Every quantity said in a piece of speech, as (value, kind).
+
+    kind is "count" (pieces, packets, a dozen...), "case" (box, peti) or a measure ("ml", "l",
+    "g", "kg"). Phrases are read whole: "do darjan" gives (24, "count") but not 2 or 12, and
+    "1 L" gives (1, "l") but not a count of 1. Used to check that a quantity the model wants to
+    add was actually said.
+    """
+    tokens = normalise_text(text).split()
+    # Hindi "do" / "दो" is also "give": "bhej do", "kar do" is not the number 2.
+    tokens = ["_" if tok in _GIVE and i and tokens[i - 1] in _VERB_STEMS else tok
+              for i, tok in enumerate(tokens)]
+    spans = []
+    for n in range(1, 9):
+        for i in range(len(tokens) - n + 1):
+            p = parse_quantity(" ".join(tokens[i:i + n]), None, language)
+            if p.status == QtyStatus.OK and p.value is not None:
+                spans.append((i, i + n, p.value, "count" if p.unit in (None, "unit") else p.unit))
+    # Drop a reading that is part of a longer phrase meaning something else ("do" in "do darjan").
+    return {(v, k) for (a, b, v, k) in spans
+            if not any(a2 <= a and b <= b2 and (b2 - a2) > (b - a) and (v2, k2) != (v, k)
+                       for (a2, b2, v2, k2) in spans)}
+
+
+def mentions_last_order(text: str) -> bool:
+    """True if the speech refers to the previous order ("pichhli baar", "போன தடவை", "same as last")."""
+    norm = normalise_text(text)
+    padded = f" {norm} "
+    return (any(tok in LAST_MARKERS for tok in norm.split())
+            or any(f" {p} " in padded for p in SAME_PHRASES))
 
 
 # --------------------------------------------------------------------------- unit resolution

@@ -4,9 +4,10 @@ Prototype of an AI telecalling agent for General Trade retailers, built for the 
 candidate challenge. The full plan, decisions and open questions are in [PLAN.md](PLAN.md).
 Every rule the agent follows is listed in [docs/rules_and_guardrails.md](docs/rules_and_guardrails.md).
 
-**Status:** Phase 0 (setup) and Phase 1 (data plus deterministic core) are done. Phase 2
-(checking Sarvam, the chosen vendor) is built and tested offline. It needs `SARVAM_API_KEY` in `.env` to run; see
-[docs/model_comparison.md](docs/model_comparison.md).
+**Status:** Phases 0–2 are done: setup, the data and deterministic core, and the check of
+Sarvam, the chosen vendor ([docs/model_comparison.md](docs/model_comparison.md)). Phase 3, the
+text-mode agent with whole-call tests, is done ([docs/call_tests.md](docs/call_tests.md)). Next is
+Phase 4, voice.
 
 ## Setup
 
@@ -27,6 +28,8 @@ point `MARICO_WORKBOOK` at it. It is git-ignored.
 |---|---|
 | `.venv/bin/python -m agent.data_loader --report docs/data_quality_report.md` | Loads the workbook into `data/marico.db` and writes the data-quality report |
 | `.venv/bin/python -m agent.context R003` | Prints the call brief the agent would use for a retailer (`--json` for everything) |
+| `.venv/bin/python -m agent.chat R003` | Talk to the agent in the terminal: you play the retailer (`--tools` shows tool calls; nothing is saved unless `--save`) |
+| `.venv/bin/python -m evals.run_call_eval` | Whole calls against a simulated retailer: CS01–CS19 and the 6 surprise scenarios (`--oracle` runs offline; `--langs` for other languages) |
 | `.venv/bin/python -m evals.run_llm_eval` | Checks the Sarvam chat models on 139 cases in 9 languages (needs `SARVAM_API_KEY`; `--oracle` runs offline) |
 | `.venv/bin/python -m evals.run_stt_eval` | Compares speech-to-text on the same sentences (needs `SARVAM_API_KEY`) |
 | `.venv/bin/python -m pytest -q` | Runs the tests, including CS01–CS19 and the PDF's surprise scenarios at tool level |
@@ -45,6 +48,8 @@ point `MARICO_WORKBOOK` at it. It is git-ignored.
 | `context.py` | The call brief, with purchase details hidden until identity is confirmed |
 | `tools.py` | The tools the language model calls during a call, and the call session that enforces the rules |
 | `conversation.py` | The tool loop between the language model and the tools, one call at a time |
+| `chat.py` | Terminal chat with the agent |
+| `quantity_native.py` | Quantity words in the nine languages' own scripts |
 | `llm/` | Model adapters (Claude; Sarvam, Gemini and OpenAI) and the model registry with prices |
 | `prompts/` | The agent's instructions |
 | `outcomes.py` | Orders, callbacks, complaints, escalations, do-not-call requests and insights, saved to SQLite and `data/outputs/` |

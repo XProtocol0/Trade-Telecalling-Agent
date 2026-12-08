@@ -79,7 +79,7 @@ def run_case(store: DataStore, case: dict, spec: ModelSpec | None, utterance: st
             **outcome, **result,
             "latency_s": round(turn.latency_s, 3), "first_latency_s": round(turn.first_latency_s, 3),
             "model_calls": turn.model_calls,
-            "usage": {"input": u.input_tokens, "output": u.output_tokens, "cached": u.cached_input_tokens},
+            "usage": u.to_dict(), "model_call_detail": turn.calls,
             "cost_inr": round(cost_inr(model, u), 5)}
 
 

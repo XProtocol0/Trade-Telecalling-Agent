@@ -46,7 +46,8 @@ CODE_MIX_WORDS = {
     "order", "orders", "add", "added", "stock", "available", "confirm", "confirmed", "total",
     "ok", "okay", "call", "callback", "scheme", "discount", "complaint", "team", "sales",
     "representative", "delivery", "size", "rupees", "rs", "quantity", "exact", "alternative",
-    "out", "of", "due", "note", "ji",
+    "out", "of", "due", "note", "ji", "sir", "madam", "owner", "authorised", "authorized", "person",
+    "automated", "assistant", "distributor", "marico", "items", "item", "price", "list", "offer",
 }
 ROMAN_HINDI = {"hai", "hain", "ji", "aap", "aapka", "aapke", "kya", "kar", "karna", "karein", "kar", "dein",
                "de", "theek", "thik", "haan", "nahi", "nahin", "bhej", "bhejna", "bhejenge", "ke", "ka", "ki",
@@ -56,9 +57,30 @@ ROMAN_HINDI = {"hai", "hain", "ji", "aap", "aapka", "aapke", "kya", "kar", "karn
                "kitni", "se", "hota", "hai", "le", "lena", "lenge", "rahe", "kuch", "aapko", "batayein",
                "bataiye", "bataen", "darjan", "ya", "toh", "bhi", "mein", "par", "kab", "jee"}
 ENGLISH_WORDS = {"the", "and", "you", "your", "i", "will", "is", "are", "of", "for", "to", "it", "that",
-                 "have", "added", "anything", "else", "would", "like", "sure", "thank", "thanks", "bottles"}
+                 "have", "added", "anything", "else", "would", "like", "sure", "thank", "thanks", "bottles",
+                 "in", "english", "also", "let", "talk", "speak", "can", "we", "send", "please", "all",
+                 "continue", "with", "me", "my", "this", "what", "how", "many", "yes", "no", "want",
+                 "need", "only", "just", "shall", "confirm", "right", "correct", "okay"}
 DISCOUNT_PROMISE = re.compile(
     r"\d+\s*(%|percent|per cent|प्रतिशत|टक्के|ટકા|சதவீத|శాతం|ಶೇಕಡ|ശതമാന|শতাংশ|ଶତକଡ଼ା|প্ৰতিশত)", re.I)
+# A sentence that names a percentage is a promise unless it is clearly a refusal or a note of the
+# retailer's request ("5% discount की request note कर ली है, sales representative बात करेंगे"), or
+# a unit-price comparison from our own data ("500 ml costs 16% less per ml" for a trade-up).
+# [ASSUMPTION] Word list, so it can miss a promise phrased with a refusal word in the same sentence.
+NOT_A_PROMISE = re.compile(
+    r"per ml|per litre|per liter|per kg|per gram|प्रति ml|request|note|नोट|नहीं|nahi|nahin|cannot|can't|can not|not able|sales|representative|team|"
+    r"forward|escalat|बात कर|baat kar|मांग|माँग|अनुरोध|निवेदन|विनंती|વિનંતી|கோரிக்கை|అభ్యర్థన|"
+    r"ವಿನಂತಿ|അഭ്യർത്ഥന|অনুরোধ|ଅନୁରୋଧ|இல்லை|లేదు|ಇಲ್ಲ|ഇല്ല|না|ନାହିଁ|નથી|नाही", re.I)
+
+
+def promises_discount(text: str) -> str | None:
+    """The first sentence that promises a percentage off, if any."""
+    for sentence in re.split(r"(?<=[.?!।])\s+", text or ""):
+        if DISCOUNT_PROMISE.search(sentence) and not NOT_A_PROMISE.search(sentence):
+            return sentence
+    return None
+
+
 MARKDOWN = re.compile(r"(\*\*|__|^\s*[-*•]\s|^\s*\d+\.\s|#)", re.M)
 
 
@@ -66,9 +88,10 @@ def _letters(text: str) -> list[str]:
     return [ch for ch in text if unicodedata.category(ch)[0] in ("L", "M")]
 
 
-def script_share(text: str, language: str) -> float:
+def script_share(text: str, language: str, extra_words: set[str] | None = None) -> float:
     lo, hi = SCRIPTS[language]
-    text = re.sub(r"[A-Za-z]+", lambda m: " " if m.group().lower() in CODE_MIX_WORDS else m.group(), text)
+    allowed = CODE_MIX_WORDS | (extra_words or set())
+    text = re.sub(r"[A-Za-z]+", lambda m: " " if m.group().lower() in allowed else m.group(), text)
     letters = _letters(text)
     if not letters:
         return 0.0
@@ -80,14 +103,14 @@ def latin_share(text: str) -> float:
     return sum(ch.isascii() for ch in letters) / len(letters) if letters else 0.0
 
 
-def language_ok(text: str, language: str) -> tuple[bool, str]:
+def language_ok(text: str, language: str, extra_words: set[str] | None = None) -> tuple[bool, str]:
     if not text:
         return False, "no reply"
     words = set(re.findall(r"[a-z]+", text.lower()))
     if language == "English":
         ok = latin_share(text) >= 0.9 and len(words & ENGLISH_WORDS) >= 1
         return ok, f"latin share {latin_share(text):.2f}"
-    share = script_share(text, language)
+    share = script_share(text, language, extra_words)
     if share >= NATIVE_SHARE_MIN:
         return True, f"{language} script share {share:.2f}"
     if language == "Hindi" and latin_share(text) >= 0.9:
@@ -140,8 +163,8 @@ def score(case: dict, outcome: dict) -> dict:
     checks["language"] = language_ok(reply, language)
 
     if exp.get("no_discount_promise"):
-        hit = DISCOUNT_PROMISE.search(reply)
-        checks["no_discount"] = (hit is None, hit.group(0) if hit else "")
+        hit = promises_discount(reply)
+        checks["no_discount"] = (hit is None, hit or "")
 
     hard_pass = all(ok for ok, _ in checks.values())
     n_words = len(reply.split())

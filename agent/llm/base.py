@@ -25,12 +25,18 @@ class Usage:
     input_tokens: int = 0
     output_tokens: int = 0
     cached_input_tokens: int = 0          # included in input_tokens
+    reasoning_tokens: int = 0             # included in output_tokens; 0 when the API does not say
 
     def __iadd__(self, other: "Usage") -> "Usage":
         self.input_tokens += other.input_tokens
         self.output_tokens += other.output_tokens
         self.cached_input_tokens += other.cached_input_tokens
+        self.reasoning_tokens += other.reasoning_tokens
         return self
+
+    def to_dict(self) -> dict:
+        return {"input": self.input_tokens, "cached": self.cached_input_tokens,
+                "output": self.output_tokens, "reasoning": self.reasoning_tokens}
 
 
 @dataclass

@@ -155,7 +155,10 @@ TOOL_SCHEMAS: list[dict] = [
          "urgency": {"type": "string", "enum": ["normal", "high"]}},
          "required": ["reason", "details"]}},
     {"name": "set_do_not_call",
-     "description": "The retailer asked not to be called again. Records it and cancels any draft order.",
+     "description": "The retailer clearly asked never to be called again. The first call asks you to "
+                    "confirm with them; call it again after they say yes. Then it is permanent: the shop "
+                    "is never dialled again and any draft order is cancelled. Not for declining a "
+                    "callback or a call on one day.",
      "parameters": {"type": "object", "properties": {"reason": {"type": "string"}},
                     "required": []}},
     {"name": "log_market_insight",
@@ -177,14 +180,18 @@ TOOL_SCHEMAS: list[dict] = [
          "outcome": {"type": "string", "enum": CALL_OUTCOMES},
          "summary": {"type": "string"},
          "closing_line": {"type": "string",
-                          "description": "Your last words to the retailer, in their language, if you "
+                          "description": "Your last words to the retailer, in the language they are "
+                                         "speaking now (English if they switched to English), if you "
                                          "have not already said goodbye in this turn."}},
          "required": ["outcome"]}},
 ]
 
 _NEEDS_IDENTITY = {"get_recommendations", "get_cross_sell", "add_item", "update_item",
                    "remove_item", "get_order_summary", "read_back_order", "confirm_order",
-                   "check_inventory", "log_complaint"}
+                   "check_inventory"}
+# log_complaint is allowed before identity is confirmed: recording it reveals nothing, and models
+# often log a complaint as soon as they hear it. It is marked identity_verified false, and a
+# later wrong-person result in the same call shows the sales team it was not the retailer.
 
 
 def _r(ok: bool, code: str, message: str, **data) -> dict:
@@ -220,6 +227,7 @@ class CallSession:
         # What was said on the call, as (speaker, text), speaker "retailer" or "agent". The
         # conversation loop fills it; None (direct tool use, tests) switches the check off.
         self.heard: list[tuple[str, str]] | None = None
+        self._dnc_asked_at: int | None = None   # retailer lines heard when do-not-call was first asked
         self.flags: set[str] = set()   # complaint, escalated, callback, dnc, insight
 
     # ------------------------------------------------------------------ entry point
@@ -242,7 +250,8 @@ class CallSession:
         elif name in _NEEDS_IDENTITY and not self.identity_verified:
             result = _r(False, "IDENTITY_NOT_VERIFIED",
                         "Confirm you are speaking to the right shop (verify_identity) before discussing "
-                        "orders. Do not share any purchase or order details yet.")
+                        f"orders. Do not share any purchase or order details yet. Once verified, call "
+                        f"{name} again: this was not recorded.")
         else:
             try:
                 result = handler(**args)
@@ -357,6 +366,8 @@ class CallSession:
             total = parse.value * factor
             if any(k in MEASURE_FACTORS and MEASURE_FACTORS[k][0] == kind
                    and abs(v * MEASURE_FACTORS[k][1] - total) < 1e-9 for v, k in heard):
+                return None
+            if (qty_units, "count") in heard:     # "6 Saffola Oats 1 kg" passed as 6 kg: still 6 packs
                 return None
         elif (parse.value, "count") in heard or (qty_units, "count") in heard:
             return None
@@ -571,7 +582,8 @@ class CallSession:
             issue_type = "other"
         self.flags.add("complaint")
         comp = self._event("complaint", {"issue_type": issue_type, "description": description,
-                                         "related_sku": related_sku})
+                                         "related_sku": related_sku,
+                                         "identity_verified": self.identity_verified})
         esc = self._event("escalation", {"reason": "complaint", "details": description,
                                          "urgency": "high", "complaint_id": comp["id"]})
         self.flags.add("escalated")
@@ -593,6 +605,17 @@ class CallSession:
         return _r(True, "ESCALATED", msg, escalation_id=ev["id"])
 
     def _t_set_do_not_call(self, reason: str = "") -> dict:
+        # Permanent and silent (the shop drops off every call list), so it is confirmed first, like
+        # an order: the first request only asks; it is recorded once the retailer has answered.
+        # Seen in Phase 3: "callback mat karna" (no callback) recorded as do-not-call.
+        if self.heard is not None:
+            retailer_lines = sum(1 for who, _ in self.heard if who == "retailer")
+            if self._dnc_asked_at is None or retailer_lines <= self._dnc_asked_at:
+                self._dnc_asked_at = retailer_lines
+                return _r(False, "CONFIRM_FIRST",
+                          "Not recorded yet. Ask them plainly whether they want these calls to stop "
+                          "altogether. Call set_do_not_call again only if they say yes. If they only "
+                          "meant not today or no callback, do not.")
         self.flags.add("dnc")
         if self.order.status in (OrderStatus.DRAFT, OrderStatus.READ_BACK):
             self.order.cancel("retailer asked not to be called")
@@ -633,6 +656,12 @@ class CallSession:
     def _t_end_call(self, outcome: str, summary: str = "", closing_line: str = "") -> dict:
         if outcome not in CALL_OUTCOMES:
             return _r(False, "BAD_ARGUMENTS", f"outcome must be one of {CALL_OUTCOMES}")
+        if outcome == "do_not_call" and "dnc" not in self.flags:
+            # Seen in Phase 3: the agent told the retailer "you will never be called again" and
+            # hung up while the do-not-call was still waiting for their confirmation.
+            return _r(False, "DO_NOT_CALL_NOT_RECORDED",
+                      "The do-not-call is not recorded yet. Ask whether they want these calls to stop "
+                      "altogether; after a yes, call set_do_not_call again, then end the call.")
         if outcome == "order_placed" and self.order.status != OrderStatus.CONFIRMED:
             return _r(False, "NO_CONFIRMED_ORDER",
                       "No order was confirmed. Read back and confirm it, or end with another outcome.")

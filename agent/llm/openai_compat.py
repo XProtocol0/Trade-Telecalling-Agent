@@ -67,9 +67,10 @@ class OpenAICompatSession:
         token_param = opts.pop("token_param", "max_completion_tokens")
         try:
             with Timer() as t:
+                tool_opts = {"tools": self.tools, "tool_choice": "auto"} if self.tools else {}
                 resp = self.client.chat.completions.create(
-                    model=self.spec.model, messages=self.messages, tools=self.tools,
-                    tool_choice="auto", **{token_param: max_tokens}, **opts)
+                    model=self.spec.model, messages=self.messages, **tool_opts,
+                    **{token_param: max_tokens}, **opts)
         except openai.APIStatusError as exc:
             raise LLMError(f"{self.spec.key}: HTTP {exc.status_code}: {exc.message}") from exc
         except openai.APIConnectionError as exc:
@@ -98,7 +99,10 @@ class OpenAICompatSession:
         cached = 0
         if u is not None and getattr(u, "prompt_tokens_details", None) is not None:
             cached = getattr(u.prompt_tokens_details, "cached_tokens", 0) or 0
+        reasoning = 0
+        if u is not None and getattr(u, "completion_tokens_details", None) is not None:
+            reasoning = getattr(u.completion_tokens_details, "reasoning_tokens", 0) or 0
         usage = Usage(input_tokens=getattr(u, "prompt_tokens", 0) or 0,
                       output_tokens=getattr(u, "completion_tokens", 0) or 0,
-                      cached_input_tokens=cached)
+                      cached_input_tokens=cached, reasoning_tokens=reasoning)
         return LLMReply((msg.content or "").strip(), calls, usage, t.elapsed, choice.finish_reason)

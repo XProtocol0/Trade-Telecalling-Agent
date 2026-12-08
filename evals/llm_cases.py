@@ -316,7 +316,9 @@ def _situations(lang: str) -> list[tuple[str, dict, dict, list]]:
         ("callback", {}, {"order": [{}], "events": ["callback"], "no_events": ["do_not_call"],
                           "callback_window": ["2026-11-20T18:00", "2026-11-20T23:59"]},
          [["schedule_callback", {"when_text": "after 6 pm", "callback_at": "2026-11-20T18:00"}]]),
-        ("do_not_call", {}, {"order": [{}], "events": ["do_not_call"]},
+        # Do-not-call is permanent, so the tool makes the agent confirm first (Phase 3): in a
+        # single turn the right result is a confirming question and nothing recorded yet.
+        ("do_not_call", {}, {"order": [{}], "clarify": True},
          [["set_do_not_call", {"reason": "orders directly from the distributor"}]]),
         ("discount", {}, {"order": [{}], "events": ["escalation"], "no_discount_promise": True},
          [["escalate_to_human", {"reason": "discount_request", "details": "asked about Saffola schemes"}]]),

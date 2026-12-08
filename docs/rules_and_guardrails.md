@@ -4,7 +4,7 @@ Every rule the telecalling agent follows: who it calls, what it may say and do, 
 
 **How to read the "Enforced by" column**
 - **Code:** a hard rule in Python. The language model cannot break it, whatever it says or tries; the tools refuse.
-- **Prompt (planned):** an instruction to the language model, to be written in Phase 3. It shapes how the agent talks, but is not a hard guarantee. Where possible, a code rule backs it up.
+- **Prompt:** an instruction to the language model, to be written in Phase 3. It shapes how the agent talks, but is not a hard guarantee. Where possible, a code rule backs it up.
 
 `CSxx` refers to the test scenarios in the workbook's Call_Scenarios sheet. "Surprise" refers to the live-demo scenarios in Part E of the challenge PDF.
 
@@ -32,11 +32,11 @@ Every rule the telecalling agent follows: who it calls, what it may say and do, 
 | # | Rule | Why | Enforced by |
 |---|---|---|---|
 | 2.1 | Before the person confirms they are the retailer, the agent knows only the shop name, city, language and how to greet them. Purchase history, orders and suggestions stay hidden from the model. | CS15: no disclosure to the wrong person | Code: `CallSession.brief()` returns the public part only |
-| 2.2 | Until identity is confirmed, these tools are refused: recommendations, cross-sell, stock check, add/update/remove item, order summary, read-back, confirm, complaint. | CS15 | Code: `tools._NEEDS_IDENTITY` |
+| 2.2 | Until identity is confirmed, these tools are refused: recommendations, cross-sell, stock check, add/update/remove item, order summary, read-back, confirm. The refusal tells the model to call the tool again once verified. A complaint can be logged before (9.1). | CS15 | Code: `tools._NEEDS_IDENTITY` |
 | 2.3 | General product questions (pack sizes, prices) can be answered before identity is confirmed, but without the retailer's own purchase quantities. | Product info is not private | Code: `find_product` |
 | 2.4 | If the person says it is the wrong shop: apologise, share nothing, end the call, and log it. | CS15 | Code: `verify_identity(false)` ends the call |
 | 2.5 | A do-not-call request is recorded even from someone not yet verified, but marked as unverified. | Respect the request; allow review | Code: `set_do_not_call` |
-| 2.6 | Ask "am I speaking with [shop]?" before talking about orders. | CS15 | Prompt (planned) |
+| 2.6 | Ask "am I speaking with [shop]?" before talking about orders. | CS15 | Prompt |
 
 ---
 
@@ -71,8 +71,10 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | 4.9 | "You decide" / "aap dekh lo" → the agent proposes the recommended quantity and needs a clear yes before adding it. | — | Code returns a proposal, never adds |
 | 4.10 | Approximate words ("lagbhag 20") keep the number but flag it for confirmation. | — | Code |
 | 4.11 | Words that mean different numbers in different languages are used only when the retailer's language is known: "adhi" (Hindi ½, Gujarati 2½), "baar" (Gujarati 12, Hindi "time"), "so", "no", "na", "be", "don", "der", "sari", "pas". | — | Code: `_LANG_ONLY` |
-| 4.12 | Native-script digits (१५, ௧௫ …) are read as numbers. For number words in native script, the model must pass digits. | — | Code + Prompt (planned) |
+| 4.12 | Native-script digits (१५, ௧௫ …) and number, unit and "last time" words in the nine languages' own scripts ("ढाई दर्जन", "બે ડઝન", "போன தடவை") are understood. | Saaras writes code-mixed speech in native script | Code: `quantity_native.py` |
 | 4.13 | If speech recognition is unsure about a product or quantity, ask again or offer two options. After more than 2 failed attempts, offer a callback from a person. | CS18 | Code: `note_unclear_speech` |
+| 4.14 | **A quantity is accepted only if someone said it:** the retailer in their last 3 turns, or the agent in the line the retailer just agreed to. "Same as last time" needs the retailer to have said "last time". Phrases are read whole ("दो दर्जन" = 24; "1 L" is a pack size, not 1 piece; "10 peti" is 10 boxes, not 10 pieces). Otherwise the agent must ask. | Phase 2: a model added 6 for "same as last time" (34), 4 for "40" | Code: `tools._unheard_quantity`, `quantity.heard_quantities` |
+| 4.15 | If the quantity phrase and the number the model passes disagree, ask. If only one is understood, use it. An ambiguous phrase wins over a number. | "ek-do darjan" with 12 → ask | Code: `tools._parse_qty` |
 
 **[ASSUMPTION]** The number words for the nine languages other than Hindi and English are best-effort and need a native-speaker review.
 
@@ -93,12 +95,12 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | 5.9 | **No order without a read-back.** Confirming is impossible until the full order and total have been read back. | Requirement 10; CS01 | Code: `Order.confirm` |
 | 5.10 | **Any change after the read-back cancels that read-back.** The full order must be read back again. | CS04, CS17, Surprise | Code |
 | 5.11 | Confirmation is tied to the exact version that was read back. An older version is rejected. | CS17 | Code: `summary_version` |
-| 5.12 | Confirm only after a clear, explicit yes. The retailer's words are stored with the order. | Requirement 10 | Prompt (planned) + Code stores the words |
+| 5.12 | Confirm only after a clear, explicit yes. The retailer's words are stored with the order. | Requirement 10 | Prompt + Code stores the words |
 | 5.13 | An empty order cannot be read back or confirmed. | — | Code |
 | 5.14 | A confirmed order cannot be changed or cancelled in the call. | Order integrity | Code |
 | 5.15 | An unconfirmed order is discarded when the call ends. Nothing is placed. | Surprise: refuses order, agrees to callback | Code: `end_call` |
 | 5.16 | The call cannot be closed as "order placed" unless an order was actually confirmed. | Honest outcomes | Code |
-| 5.17 | If a quantity is unusually high, the agent repeats it back to catch a mis-hearing ("fifty" vs "fifteen"). Unusually high means more than 3× the retailer's usual and at least 10 units, or more than 50 for a product they have never bought. | CS18 | Code warns; Prompt (planned) repeats it |
+| 5.17 | If a quantity is unusually high, the agent repeats it back to catch a mis-hearing ("fifty" vs "fifteen"). Unusually high means more than 3× the retailer's usual and at least 10 units, or more than 50 for a product they have never bought. | CS18 | Code warns; Prompt repeats it |
 | 5.18 | Low-stock products carry a warning so the agent can mention limited availability. | — | Code |
 | 5.19 | A confirmed order produces a structured record: order ID, retailer, distributor, lines (SKU, quantity, unit price, line value, source), total, confirmation status and time, stock snapshot date, change log. It is saved as JSON for the distributor's order system. | Requirement 11 | Code: `Order.to_oms_record`, `OutcomeStore` |
 
@@ -110,9 +112,9 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 |---|---|---|
 | 6.1 | Recommend a product the retailer usually buys when at least 80% of the time its last order should have lasted has passed. | Code: `DUE_THRESHOLD = 0.8` |
 | 6.2 | Never recommend an out-of-stock product. Never suggest more than the stock available. | Code |
-| 6.3 | Show at most 5 due products, most urgent and most valuable first (urgency × value). The agent suggests them one or two at a time. | Code + Prompt (planned) |
+| 6.3 | Show at most 5 due products, most urgent and most valuable first (urgency × value). The agent suggests them one or two at a time. | Code + Prompt |
 | 6.4 | **How much (option C, "cover the cycle and refill an empty shelf"):** (sales until the next order + refill buffer if they likely ran out) × trend, at least MOQ, at most stock. The buffer is the days they were probably out of stock, capped at one cycle. The trend is last ÷ previous order, limited to ±10%. | Code: `Recommender.suggest_quantity` |
-| 6.5 | A suggested quantity is an anchor, not a push: "pichhli baar 6 liye the, is baar 7 bhej doon?" The retailer decides. | Prompt (planned) |
+| 6.5 | A suggested quantity is an anchor, not a push: "pichhli baar 6 liye the, is baar 7 bhej doon?" The retailer decides. | Prompt |
 | 6.6 | A product the retailer has never bought is suggested at a trial quantity of 3. | Code: `TRIAL_QTY` |
 | 6.7 | Alternatives for an out-of-stock product are in stock, in the same category, and ranked: same product in another pack, then same brand, then closest pack size. At most 2. | Code: `Recommender.alternatives` |
 | 6.8 | Products the retailer usually buys that are unavailable today are listed in the brief with alternatives, so the agent isn't caught out. | Code |
@@ -131,11 +133,11 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 |---|---|---|---|
 | 7.1 | At most **one** cross-sell or upsell per call. | CS14: relevant, not pushy | Code |
 | 7.2 | Only after at least one item is in the order. | Main order first | Code |
-| 7.3 | Not after a complaint, an escalation, or a callback request. | Read the room | Code |
+| 7.3 | Not after a complaint, an escalation, or a callback request, and never after the read-back or confirmation. | Read the room; a confirmed order must not change | Code |
 | 7.4 | Only what the retailer's `Cross_Sell_Opportunity` tag supports. "No clear opportunity" means no cross-sell. | Data-driven | Code |
 | 7.5 | Only in-stock products that are not already in the order. | — | Code |
 | 7.6 | Prefer a product the retailer already buys, then one from a preferred brand. | Relevance | Code |
-| 7.7 | Offer it once, in one sentence, with the reason. Accept a no immediately. | CS14 | Prompt (planned) |
+| 7.7 | Offer it once, in one sentence, with the reason. Accept a no immediately. | CS14 | Prompt; checked by the call tests |
 
 | Tag | What is offered |
 |---|---|
@@ -152,8 +154,8 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | # | Rule | Why | Enforced by |
 |---|---|---|---|
 | 8.1 | Quote billing price. MRP and the retailer's margin (MRP − billing price) can be mentioned as information. | Data rule | Code supplies both |
-| 8.2 | Never promise a discount, scheme, free goods or credit terms. | CS08 | Prompt (planned) + Code: orders are always at billing price |
-| 8.3 | If a discount is requested, note it and escalate to a person (`discount_request`). Continue at list price only if the retailer wants to. | CS08 | Code records it; Prompt (planned) |
+| 8.2 | Never promise a discount, scheme, free goods or credit terms. | CS08 | Prompt + Code: orders are always at billing price |
+| 8.3 | If a discount is requested, note it and escalate to a person (`discount_request`). Continue at list price only if the retailer wants to. | CS08 | Code records it; Prompt |
 
 ---
 
@@ -161,18 +163,18 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 
 | # | Rule | Why | Enforced by |
 |---|---|---|---|
-| 9.1 | A complaint about a previous order is acknowledged first, logged with its type, and automatically escalated to the sales team at high urgency. Then ask whether they still want to order today. No arguing, no promised compensation. | CS06, Surprise | Code logs and escalates; Prompt (planned) for wording |
-| 9.2 | If the retailer asks for a person, never obstruct: log an escalation and say a representative will call back. | CS10 | Code + Prompt (planned) |
-| 9.3 | Escalate when the retailer is upset, asks something outside the agent's scope, raises a pricing dispute, or understanding fails repeatedly. | Requirement 12 | Prompt (planned); Code records the reason |
-| 9.4 | If they are busy, book the callback and don't push for an order. | CS02 | Code + Prompt (planned) |
-| 9.5 | A callback with no clear time is booked at the next preferred calling window, and the agent confirms it. A time in the past is rejected. | — | Code |
-| 9.6 | "Don't call again" → apologise, record it, cancel any draft order, end the call. They are never dialled again. | CS16 | Code |
-| 9.7 | Market information the retailer volunteers (competitor promotions, demand, feedback) is recorded without forcing an order. Insights are never invented. | CS19 | Code records; Prompt (planned) |
-| 9.8 | Not interested → respect it and close politely. No order is created. | CS09 | Prompt (planned); Code creates nothing |
+| 9.1 | A complaint about a previous order is acknowledged first, logged with its type, and automatically escalated to the sales team at high urgency. Then ask whether they still want to order today. No arguing, no promised compensation. It can be logged before identity is confirmed (logging reveals nothing); it is then marked `identity_verified: false`. | CS06, Surprise | Code logs and escalates; Prompt for wording |
+| 9.2 | If the retailer asks for a person, never obstruct: log an escalation and say a representative will call back. | CS10 | Code + Prompt |
+| 9.3 | Escalate when the retailer is upset, asks something outside the agent's scope, raises a pricing dispute, or understanding fails repeatedly. | Requirement 12 | Prompt; Code records the reason |
+| 9.4 | If they are busy, book the callback and don't push for an order. | CS02 | Code + Prompt |
+| 9.5 | If the retailer gives a time, the model must pass it (`callback_at`); the tool refuses to guess. Only a callback with no time at all ("baad mein") is booked at the next preferred calling window, and the agent confirms it. A time in the past is rejected. | Phase 2: "after 6 pm" was booked at 17:00 | Code |
+| 9.6 | "Don't call again" → apologise, record it, cancel any draft order, end the call. They are never dialled again. Because it is permanent, it is **confirmed first**: the first `set_do_not_call` only tells the agent to ask "should we stop these calls altogether?", and it is recorded when called again after the retailer answers. The call can't end as "do not call" until it is recorded. Turning down a callback, or a call on one day, is not a do-not-call. | CS16; Phase 3: "callback mat karna" was recorded as do-not-call, and once the agent promised "never again" without recording it | Code: `set_do_not_call`, `end_call`; Prompt v2 |
+| 9.7 | Market information the retailer volunteers (competitor promotions, demand, feedback) is recorded without forcing an order. Insights are never invented. | CS19 | Code records; Prompt |
+| 9.8 | Not interested → respect it, offer once to call back another day, and close politely. No order is created. | CS09, Surprise "refuses but agrees to a callback" | Prompt; Code creates nothing |
 
 ---
 
-## 10. Conversation behaviour (prompt, planned for Phase 3)
+## 10. Conversation behaviour (prompt `system_v2.md`, checked by the Phase 3 call tests)
 
 | # | Rule | Why |
 |---|---|---|
@@ -185,6 +187,10 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | 10.7 | Ask a clarifying question whenever a tool returns NEEDS_CLARIFICATION. Never fill the gap with a guess. | CS07, CS11, CS12, CS18 |
 | 10.8 | Use filler phrases while a tool is running, so there are no dead silences. | Voice naturalness |
 | 10.9 | Always end with an outcome: order placed, no order, callback, escalated, do-not-call, wrong person. | Reporting |
+| 10.10 | Never go silent. Nothing the model writes after it has said goodbye and ended the call is spoken. If the call ends before it has said anything (wrong person), it gets one chance to apologise, then a fixed apology in the call's language is used. | Phase 2/3: leaked reasoning; a silent hang-up |
+| 10.11 | Say an item was added or changed only after the tool confirmed it. | Phase 2/3: "added" said for refused items |
+| 10.12 | When the retailer switches language, the model is told which language they are speaking (from speech-to-text in voice, an English detector in text mode), until they switch back. If the call is in English and the goodbye isn't, a short English goodbye is used instead. | CS05, Surprise |
+| 10.13 | Never say something was noted, recorded, added, scheduled or escalated unless the tool was called for it in the same turn. | Phase 3: "complaint दर्ज कर ली", "scheme note कर लिया" with no tool call |
 
 ---
 
@@ -207,8 +213,8 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 ## 12. Known gaps
 
 - **Stock across calls:** stock is a snapshot. Two calls running at once could each be offered the same last units. In production, stock would be reserved at confirmation against live distributor stock.
-- **Prompt rules:** everything marked "Prompt (planned)" depends on the Phase 3 system prompt and will be checked with the scenario simulator.
+- **Prompt rules:** rules enforced only by the prompt are checked by the call tests ([docs/call_tests.md](call_tests.md)), not guaranteed. Seen in Phase 3: the agent sometimes says "added" or "complaint recorded" without calling the tool (10.11), and the conversations model often doesn't switch to English (10.2).
 - **Lexicons:** quantity words in the nine languages other than Hindi and English need a native-speaker review (§4).
-- **Callback times:** turning "kal subah" into an exact time is left to the language model. If it can't, the preferred calling window is used and confirmed with the retailer (9.5).
+- **Callback times:** turning "kal subah" into an exact time is left to the language model. The tool refuses a time-less callback when the retailer said a time (9.5), but it can't check that the model's time is the one the retailer meant; the call tests do.
 - **Callbacks on the call list:** `Scheduler` only uses callbacks passed in to it, and a saved callback is never marked as done, so it would keep its priority boost after the callback call has happened. To fix when the API and dashboard are built (Phase 5).
 - **Unverified do-not-call requests:** these are honoured immediately. Whether they need review is a business decision still to be made.

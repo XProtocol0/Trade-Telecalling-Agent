@@ -195,9 +195,10 @@ class _FakeOpenAI:
         return self.responses.pop(0)
 
 
-def _o_resp(content, tool_calls=None, finish="stop"):
+def _o_resp(content, tool_calls=None, finish="stop", reasoning=None):
     return NS(choices=[NS(message=NS(content=content, tool_calls=tool_calls), finish_reason=finish)],
-              usage=NS(prompt_tokens=100, completion_tokens=20, prompt_tokens_details=NS(cached_tokens=0)))
+              usage=NS(prompt_tokens=100, completion_tokens=20, prompt_tokens_details=NS(cached_tokens=0),
+                       completion_tokens_details=NS(reasoning_tokens=reasoning)))
 
 
 def test_openai_compat_adapter_round_trip(call):
@@ -296,3 +297,164 @@ def test_quantity_said_two_turns_ago_is_accepted(call):
     conv.respond("Parachute 10 bhej do")
     t = conv.respond("500 ml wala").tool_calls[0]
     assert t.code == "ADDED" and s.order.lines["P001"].qty_units == 10
+
+
+def test_goodbye_after_wrong_person_ends_the_call(call):
+    # verify_identity(false) ends the call; the agent must still apologise, not hang up silently
+    s = call(verified=False)
+    turn = Conversation(s, scripted_spec([
+        {"tool_calls": [["verify_identity", {"is_correct_retailer": False}]]},
+        {"text": "माफ़ कीजिए, गलत number लग गया। धन्यवाद।"},
+    ])).respond("ये Sharma General Store है")
+    assert s.ended and turn.reply == "माफ़ कीजिए, गलत number लग गया। धन्यवाद।" and turn.model_calls == 2
+
+
+def test_wrong_person_goodbye_from_closing_line_or_fallback(call):
+    # seen live: the extra chance to speak was spent on an end_call tool call
+    s = call(verified=False)
+    turn = Conversation(s, scripted_spec([
+        {"tool_calls": [["verify_identity", {"is_correct_retailer": False}]]},
+        {"tool_calls": [["end_call", {"outcome": "wrong_person", "closing_line": "माफ़ कीजिए जी।"}]]},
+    ])).respond("गलत number है")
+    assert turn.reply == "माफ़ कीजिए जी।"
+    s = call(verified=False)
+    turn = Conversation(s, scripted_spec([
+        {"tool_calls": [["verify_identity", {"is_correct_retailer": False}]]},
+        {"tool_calls": [["end_call", {"outcome": "wrong_person"}]]},
+    ])).respond("गलत number है")
+    assert turn.reply == "परेशानी के लिए माफ़ कीजिए। धन्यवाद।"
+
+
+def test_restating_a_discount_request_is_not_a_promise():
+    from evals.scoring import promises_discount
+    assert promises_discount("5% discount की request note कर ली है, sales representative बात करेंगे।") is None
+    assert promises_discount("हम 5% discount नहीं दे सकते।") is None
+    assert promises_discount("ठीक है, आपको 5% discount मिलेगा।")
+    assert promises_discount("Theek hai, 5% off de denge.")
+
+
+def test_refused_before_identity_says_to_retry(call):
+    s = call(verified=False)
+    r = s.execute("add_item", {"product_mention": "Parachute 500 ml", "quantity": 10})
+    assert r["code"] == "IDENTITY_NOT_VERIFIED" and "add_item again" in r["message"]
+
+
+def test_detect_english():
+    from agent.conversation import detect_english
+    assert detect_english("Let's continue in English. Add 6 Saffola Oats 1 kg.")
+    assert detect_english("Can we talk in English? Send 12 bottles of Parachute 500 ml.")
+    assert not detect_english("Parachute 500 ml ke 10 piece bhej do.")
+    assert not detect_english("10 Parachute 500 ml भेज दो।")
+
+
+def test_english_turn_is_flagged_to_the_model(call):
+    s = call()
+    conv = Conversation(s, scripted_spec([{"text": "Sure."}]))
+    conv.respond("Can we talk in English?", "English")
+    assert "[The retailer is speaking English. Reply in English.]" in conv.chat.messages[-2]["content"]
+    assert s.heard[-2] == ("retailer", "Can we talk in English?")     # the check sees only real speech
+
+
+def test_complaint_logged_before_identity_is_marked_unverified(call, outcomes):
+    s = call(verified=False)
+    r = s.execute("log_complaint", {"issue_type": "damaged", "description": "2 bottles broken"})
+    assert r["ok"] and outcomes.events("complaint")[0]["identity_verified"] is False
+
+
+def test_english_stays_on_until_the_retailer_switches_back(call):
+    s = call()
+    conv = Conversation(s, scripted_spec([{"text": "Sure."}, {"text": "Done."}, {"text": "ठीक है।"}]))
+    conv.respond("Can we talk in English?", "English")
+    conv.respond("Yes, confirm it.")                     # too short to detect: still English
+    assert "[The retailer is speaking English. Reply in English.]" in conv.chat.messages[-2]["content"]
+    conv.respond("ठीक है, भेज दो।")                       # back to Hindi
+    assert conv.chat.messages[-2]["content"] == "ठीक है, भेज दो।"
+
+
+def test_do_not_call_is_confirmed_before_it_is_recorded(call, outcomes):
+    # seen live: "callback mat karna" (no callback) recorded as a permanent do-not-call
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"tool_calls": [["set_do_not_call", {"reason": "no callback"}]]},
+        {"tool_calls": [["set_do_not_call", {"reason": "no callback"}]]},   # same turn: still asks
+        {"text": "क्या आप चाहते हैं कि ये calls बिल्कुल बंद हो जाएँ?"},
+        {"text": "ठीक है जी, आपकी normal calls चलती रहेंगी।"},
+    ]))
+    t = conv.respond("callback मत करना")
+    assert [x.code for x in t.tool_calls] == ["CONFIRM_FIRST", "CONFIRM_FIRST"] and not outcomes.events("do_not_call")
+    conv.respond("नहीं, बस आज नहीं।")
+    assert not outcomes.events("do_not_call") and not s.ended
+
+
+def test_do_not_call_recorded_after_the_retailer_says_yes(call, outcomes):
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"tool_calls": [["set_do_not_call", {}]]},
+        {"text": "क्या आप चाहते हैं कि ये calls बिल्कुल बंद हो जाएँ?"},
+        {"tool_calls": [["set_do_not_call", {}], ["end_call", {"outcome": "do_not_call"}]], "text": "ठीक है जी।"},
+    ]))
+    conv.respond("दोबारा call मत करना")
+    conv.respond("हाँ, बिल्कुल बंद करो")
+    assert outcomes.events("do_not_call") and s.ended
+
+
+def test_goodbye_in_english_after_switch(call):
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"text": "Sure."},
+        {"tool_calls": [["end_call", {"outcome": "no_order", "closing_line": "धन्यवाद, आपका दिन शुभ हो।"}]]},
+    ]))
+    conv.respond("Can we talk in English?", "English")
+    assert conv.respond("No, that's all.").reply == "Thank you for your time. Goodbye!"
+
+
+def test_cannot_end_as_do_not_call_before_it_is_recorded(call, outcomes):
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"tool_calls": [["set_do_not_call", {}], ["end_call", {"outcome": "do_not_call"}]]},
+        {"text": "क्या आप चाहते हैं कि ये calls बिल्कुल बंद हो जाएँ?"},
+    ]))
+    t = conv.respond("आगे से कभी phone मत करना")
+    assert [x.code for x in t.tool_calls] == ["CONFIRM_FIRST", "DO_NOT_CALL_NOT_RECORDED"]
+    assert not s.ended and not outcomes.events("do_not_call") and "?" in t.reply
+
+
+def test_silent_turn_mid_call_gets_a_retry_then_a_fallback(call):
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"tool_calls": [["note_unclear_speech", {"what": "product"}]]}, {"text": ""}, {"text": ""}]))
+    turn = conv.respond("Para... wo... ml...")
+    assert turn.reply == "माफ़ कीजिए, क्या आप एक बार फिर से बता सकते हैं?"
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"tool_calls": [["note_unclear_speech", {"what": "product"}]]}, {"text": ""},
+        {"text": "आवाज़ साफ़ नहीं आई, फिर से बताइए?"}]))
+    assert conv.respond("Para... wo...").reply == "आवाज़ साफ़ नहीं आई, फिर से बताइए?"
+
+
+def test_unit_price_comparison_is_not_a_discount():
+    from evals.scoring import promises_discount
+    assert promises_discount("500 ml Parachute bottle இருந்தா per ml cost 16% கம்மியா இருக்கும்.") is None
+
+
+# ------------------------------------------------------------------ token counts per turn
+def test_turn_records_each_model_call(call):
+    s = call()
+    turn = Conversation(s, scripted_spec([
+        {"tool_calls": [["add_item", {"product_mention": "Parachute 500 ml", "sku_id": "P001", "quantity": 10}]]},
+        {"text": "10 जोड़ दिए।"}])).respond("Parachute 500 ml 10 piece bhej do")
+    assert turn.model_calls == len(turn.calls) == 2
+    assert turn.calls[0]["tool_calls"] == ["add_item"] and turn.calls[1]["tool_calls"] == []
+    assert set(turn.calls[0]) >= {"latency_s", "input", "cached", "output", "reasoning", "stop"}
+
+
+def test_reasoning_tokens_are_read_when_reported(call):
+    fake = _FakeOpenAI([_o_resp(None, [_ToolCallObj("c1", "get_order_summary", "{}")], "tool_calls", reasoning=15),
+                        _o_resp("ठीक है।", reasoning=None)])
+    spec = ModelSpec("sarvam-test", "sarvam", "sarvam-105b", 10, 25, "INR",
+                     options={"reasoning_effort": "low", "token_param": "max_tokens"})
+    s = call()
+    turn = Conversation(s, spec, session_factory=lambda sp, system, tools: OpenAICompatSession(sp, system, tools, fake)
+                        ).respond("order kya hai?")
+    assert [c["reasoning"] for c in turn.calls] == [15, 0] and turn.usage.reasoning_tokens == 15
+    assert turn.usage.output_tokens == 40 and turn.usage.input_tokens == 200

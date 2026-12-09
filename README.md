@@ -7,7 +7,8 @@ Every rule the agent follows is listed in [docs/rules_and_guardrails.md](docs/ru
 **Status:** Phases 0–2 are done: setup, the data and deterministic core, and the check of
 Sarvam, the chosen vendor ([docs/model_comparison.md](docs/model_comparison.md)). Phase 3, the
 text-mode agent with whole-call tests, is done ([docs/call_tests.md](docs/call_tests.md)). Phase 4,
-voice, is in progress ([docs/voice.md](docs/voice.md)).
+voice, is done ([docs/voice.md](docs/voice.md)). The written deliverables B–E and the demo script
+are in [docs/deliverables/](docs/deliverables/README.md).
 
 ## Setup
 

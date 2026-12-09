@@ -103,7 +103,9 @@ def latin_share(text: str) -> float:
     return sum(ch.isascii() for ch in letters) / len(letters) if letters else 0.0
 
 
-def language_ok(text: str, language: str, extra_words: set[str] | None = None) -> tuple[bool, str]:
+def language_ok(text: str, language: str, extra_words: set[str] | None = None,
+                allow_roman: bool = True) -> tuple[bool, str]:
+    """allow_roman=False: Hindi must be in Devanagari (the voice reads romanised Hindi badly)."""
     if not text:
         return False, "no reply"
     words = set(re.findall(r"[a-z]+", text.lower()))
@@ -113,7 +115,7 @@ def language_ok(text: str, language: str, extra_words: set[str] | None = None) -
     share = script_share(text, language, extra_words)
     if share >= NATIVE_SHARE_MIN:
         return True, f"{language} script share {share:.2f}"
-    if language == "Hindi" and latin_share(text) >= 0.9:
+    if language == "Hindi" and allow_roman and latin_share(text) >= 0.9:
         hits = len(words & ROMAN_HINDI)
         return hits >= 2, f"romanised Hindi words: {hits}"
     return False, f"{language} script share {share:.2f}"

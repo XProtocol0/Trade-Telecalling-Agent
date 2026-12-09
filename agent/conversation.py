@@ -22,7 +22,7 @@ from agent.order_state import OrderStatus
 from agent.tools import TOOL_SCHEMAS, CallSession
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
-DEFAULT_PROMPT = "system_v2.md"
+DEFAULT_PROMPT = "system_v3.md"
 MAX_TOOL_ROUNDS = 6           # model calls per retailer turn before we stop the loop
 CALL_CONNECTED = "[The call has connected. The retailer has picked up.]"
 # Last resort when a call ends and the model said nothing: never hang up in silence.
@@ -85,6 +85,23 @@ def _mostly_latin(text: str) -> bool:
 def _native_script(text: str) -> bool:
     letters = [ch for ch in text if ch.isalpha()]
     return bool(letters) and sum(not ch.isascii() for ch in letters) / len(letters) >= 0.3
+
+
+# "English" in Latin and in each language's script, for "can we talk in English?" said inside a
+# Marathi or Tamil sentence (seen in Phase 4).
+_ENGLISH_NAMES = re.compile(r"english|इंग्लिश|अंग्रेज़ी|अंग्रेजी|इंग्रजी|ઇંગ્લિશ|અંગ્રેજી|ஆங்கில|இங்கிலீஷ்|ఇంగ్లీష్|"
+                            r"ఆంగ్ల|ಇಂಗ್ಲಿಷ್|ಆಂಗ್ಲ|ഇംഗ്ലീഷ്|ইংরেজি|ইংলিশ|ଇଂରାଜୀ|ଇଂଲିଶ", re.I)
+
+
+def turn_language(text: str) -> str | None:
+    """'English' if the retailer is speaking English, or asks to (an English line, or a line that
+    names English and has some English in it: "…मालक बोलतोय. can we talk in English?").
+    'English नहीं आती' does not count. Otherwise None (the call's language)."""
+    if detect_english(text):
+        return "English"
+    if _ENGLISH_NAMES.search(text) and len(set(re.findall(r"[a-z]+", text.lower())) & _ENGLISH_MARKERS) >= 2:
+        return "English"
+    return None
 
 
 _ALLOWED_ARGS = {s["name"]: set(s["parameters"].get("properties", {})) for s in TOOL_SCHEMAS}
@@ -162,7 +179,7 @@ class Conversation:
             self.session.note_speech("agent" if m["role"] == "assistant" else "retailer", m["content"])
         self.turns: list[Turn] = []
 
-    def respond(self, retailer_text: str, detected_language: str | None = None) -> Turn:
+    def respond(self, retailer_text: str, detected_language: str | None = None, *, spoken: bool = True) -> Turn:
         """detected_language: the language the retailer just spoke, from speech-to-text (Saaras
         returns one per utterance) or detect_english() in text mode. When it is not the call's
         language, the model is told, so it switches with them."""
@@ -177,7 +194,8 @@ class Conversation:
                                f"Reply in {self.speaking}.]")
         else:
             self.chat.add_user(retailer_text)
-        self.session.note_speech("retailer", retailer_text)
+        if spoken:        # a nudge such as "the retailer is silent" is not something they said
+            self.session.note_speech("retailer", retailer_text)
         traces: list[ToolTrace] = []
         usage = Usage()
         stats: list[dict] = []
@@ -244,6 +262,19 @@ class Conversation:
                 if not reply:
                     reply = PLEASE_REPEAT.get(self.speaking, PLEASE_REPEAT["English"])
                     self.chat.add_assistant(reply)
+            if (reply and not error and not self.session.ended and self.speaking == "English"
+                    and not _mostly_latin(reply)):
+                # Seen in Phase 4 (Marathi, by voice): the retailer switched to English and the
+                # model kept answering in Marathi, even with the note. Ask once to say it in English.
+                self.chat.add_user("[Your last reply was not in English. The retailer is speaking English: "
+                                   "say the same thing again, in English only.]")
+                r = generate()
+                if r.text and _mostly_latin(r.text) and not r.tool_calls:
+                    reply = r.text.strip()
+                elif r.tool_calls:      # keep the native history valid: answer the calls, unrun
+                    self.chat.add_tool_results([(c, json.dumps({"ok": False, "code": "NOT_RUN",
+                                                                "message": "Just repeat your reply in English."}))
+                                                for c in r.tool_calls])
         except LLMError as exc:
             error = str(exc)
         if reply:

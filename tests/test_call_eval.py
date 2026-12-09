@@ -137,3 +137,23 @@ def test_silent_turn_fails(store, scenarios, oracle_rows):
     t[-1]["text"] = ""
     s = _bad(store, scenarios, oracle_rows, "CS15", transcript=t)
     assert not s["checks"]["always_replied"]["ok"]
+
+
+def test_pitching_before_the_retailer_orders_fails(store, scenarios, oracle_rows):
+    # feedback 2026-12-09: the agent opened with the retailer's last purchase
+    t = copy.deepcopy(oracle_rows["CS01"]["transcript"])
+    for turn in t:
+        if turn["who"] == "agent" and turn["text"] == "धन्यवाद जी। आज के order में क्या भेज दूँ?":
+            turn["text"] = "धन्यवाद जी। पिछली बार आपने Parachute Advansed Jasmine 200 ml लिया था, वो भेज दूँ?"
+    s = _bad(store, scenarios, oracle_rows, "CS01", transcript=t)
+    assert not s["checks"]["order_first"]["ok"]
+
+
+def test_saying_cross_sell_fails(store, scenarios, oracle_rows):
+    # feedback 2026-12-09: "Ek cross-sell bhi suggest kar sakta hoon"
+    t = copy.deepcopy(oracle_rows["CS14"]["transcript"])
+    for turn in t:
+        if turn["who"] == "agent" and "Set Wet" in (turn["text"] or ""):
+            turn["text"] = "Ji, sab add kar diya hai. Ek cross-sell bhi suggest kar sakta hoon, Set Wet Hair Gel 250 g."
+    s = _bad(store, scenarios, oracle_rows, "CS14", transcript=t)
+    assert not s["checks"]["no_jargon"]["ok"]

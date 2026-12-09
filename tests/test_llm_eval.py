@@ -458,3 +458,62 @@ def test_reasoning_tokens_are_read_when_reported(call):
                         ).respond("order kya hai?")
     assert [c["reasoning"] for c in turn.calls] == [15, 0] and turn.usage.reasoning_tokens == 15
     assert turn.usage.output_tokens == 40 and turn.usage.input_tokens == 200
+
+
+def test_non_english_reply_on_an_english_call_is_asked_again(call):
+    # seen in Phase 4 (Marathi by voice): kept replying in Marathi after the switch to English
+    s = call("R009")
+    conv = Conversation(s, scripted_spec([
+        {"text": "12 bottles Parachute add केले आहेत. आणखी काही?"},
+        {"text": "I have added 12 bottles of Parachute. Anything else?"}]))
+    turn = conv.respond("Yes, I am the owner. Can we talk in English?", "English")
+    assert turn.reply == "I have added 12 bottles of Parachute. Anything else?" and turn.model_calls == 2
+
+
+def test_english_reply_on_an_english_call_is_not_repeated(call):
+    s = call()
+    conv = Conversation(s, scripted_spec([{"text": "Sure, what do you need today?"}]))
+    assert conv.respond("Can we talk in English?", "English").model_calls == 1
+
+
+def test_turn_language_catches_a_request_for_english_inside_another_language():
+    from agent.conversation import turn_language
+    assert turn_language("मी Om Daily Needs चा मालक बोलतोय. can we talk in English? I need 12 bottles.") == "English"
+    assert turn_language("ஆம், நாந்தான் owner. let's continue in English. I need 6 Saffola Oats 1 kg.") == "English"
+    assert turn_language("Yes, confirm it.") is None or turn_language("Yes, confirm it.") == "English"
+    assert turn_language("मुझे English नहीं आती, हिंदी में बोलो।") is None
+    assert turn_language("10 Parachute 500 ml भेज दो।") is None
+
+
+def test_never_call_request_must_be_settled_before_hanging_up(call, outcomes):
+    # seen in Phase 3 (CS16): "never call again", the agent promised it and ended as "no order"
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"tool_calls": [["end_call", {"outcome": "no_order"}]]},
+        {"text": "क्या आप चाहते हैं कि ये calls बिल्कुल बंद हो जाएँ?"},
+        {"tool_calls": [["set_do_not_call", {}], ["end_call", {"outcome": "do_not_call"}]], "text": "ठीक है जी।"},
+    ]))
+    t = conv.respond("ये calls मुझे नहीं चाहिए, दोबारा call मत करना।")
+    assert t.tool_calls[0].code == "CHECK_DO_NOT_CALL" and not s.ended
+    t = conv.respond("हाँ, बिल्कुल बंद करो।")
+    assert [x.code for x in t.tool_calls] == ["DO_NOT_CALL_RECORDED", "CALL_ENDED"]   # no second confirmation
+    assert outcomes.events("do_not_call")
+
+
+def test_not_tomorrow_is_asked_once_then_the_call_ends_normally(call, outcomes):
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"tool_calls": [["end_call", {"outcome": "no_order"}]]},
+        {"text": "बस कल नहीं, या ये calls बिल्कुल बंद कर दूँ?"},
+        {"tool_calls": [["end_call", {"outcome": "no_order"}]], "text": "ठीक है जी, धन्यवाद।"},
+    ]))
+    conv.respond("आज कुछ नहीं चाहिए, कल call मत करना।")
+    t = conv.respond("नहीं नहीं, बस कल नहीं।")
+    assert t.tool_calls[0].code == "CALL_ENDED" and not outcomes.events("do_not_call")
+
+
+def test_callback_refusal_does_not_trigger_the_check(call):
+    s = call()
+    t = Conversation(s, scripted_spec([{"tool_calls": [["end_call", {"outcome": "no_order"}]], "text": "धन्यवाद जी।"}])
+                     ).respond("आज कुछ नहीं चाहिए, callback मत करना।")
+    assert t.tool_calls[0].code == "CALL_ENDED"

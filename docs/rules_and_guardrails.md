@@ -174,7 +174,7 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 
 ---
 
-## 10. Conversation behaviour (prompt `system_v2.md`, checked by the Phase 3 call tests)
+## 10. Conversation behaviour (prompt `system_v3.md`, checked by the Phase 3 call tests)
 
 | # | Rule | Why |
 |---|---|---|
@@ -190,6 +190,11 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | 10.10 | Never go silent. Nothing the model writes after it has said goodbye and ended the call is spoken. If the call ends before it has said anything (wrong person), it gets one chance to apologise, then a fixed apology in the call's language is used. | Phase 2/3: leaked reasoning; a silent hang-up |
 | 10.11 | Say an item was added or changed only after the tool confirmed it. | Phase 2/3: "added" said for refused items |
 | 10.12 | When the retailer switches language, the model is told which language they are speaking (from speech-to-text in voice, an English detector in text mode), until they switch back. If the call is in English and the goodbye isn't, a short English goodbye is used instead. | CS05, Surprise |
+| 10.17 | If the retailer said "don't call again" and the agent tries to end the call without recording it, the call can't end until the agent has asked whether the calls should stop altogether. A yes is recorded at once. | Phase 3 CS16 | Code: `end_call`, `DNC_PHRASES` |
+| 10.18 | By voice: if the retailer picks up and says nothing for 4 s, the agent greets them first. Talking over the agent stops its voice; a reply that wasn't spoken is logged as such, and the agent answers both parts in its next reply. | Phase 4 | Code: `agent/voice/brain.py` |
+| 10.14 | Take the retailer's order first. After identity is confirmed, ask what they need; don't mention their last order, due items or anything to buy until they have given their order (or ask for suggestions). Then suggest due items one at a time, then the one extra product. | Feedback 2026-12-09; checked by `order_first` in the call tests |
+| 10.15 | Talk like a sales representative: never say internal words such as cross-sell, upsell, trade-up, SKU, tool or read-back. | Feedback 2026-12-09 ("Ek cross-sell bhi suggest kar sakta hoon"); checked by `no_jargon` |
+| 10.16 | Hindi is written in Devanagari, never romanised, because the voice reads Devanagari far better. | Live voice call 2026-12-09 |
 | 10.13 | Never say something was noted, recorded, added, scheduled or escalated unless the tool was called for it in the same turn. | Phase 3: "complaint दर्ज कर ली", "scheme note कर लिया" with no tool call |
 
 ---

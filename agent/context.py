@@ -24,7 +24,8 @@ POLICY = [
     "Never add an item or quantity the retailer did not clearly agree to.",
     "Never accept more than the stock the tools report; offer the available quantity instead.",
     "Read back the full order and get an explicit yes before confirming.",
-    "Offer at most one cross-sell, after the main order, and accept a no immediately.",
+    "First ask what they need and take their order; suggest anything only after that. Suggest at "
+    "most one extra product, and accept a no immediately.",
     "If the retailer asks for a person, complains, or is upset, log it and offer a callback.",
 ]
 
@@ -92,16 +93,18 @@ def render_brief(brief: dict) -> str:
     lo = brief["last_order"]
     if lo["items"]:
         items = ", ".join(f"{i['product']} × {i['last_qty']}" for i in lo["items"])
-        lines.append(f"Most recent order ({lo['days_ago']} days ago): {items}.")
+        lines.append(f"Most recent order ({lo['days_ago']} days ago, for your reference; do not bring it up "
+                     f"before they have given their order): {items}.")
     if brief["recommended_now"]:
-        lines.append("Due now (suggested qty, capped by stock):")
+        lines.append("Usually due now (suggested qty, capped by stock). Suggest these only after they "
+                     "have given their own order, one at a time:")
         for x in brief["recommended_now"]:
             lines.append(f"  - {x['sku_id']} {x['product']}: suggest {x['suggested_qty']} "
                          f"(last {x['last_qty']}, stock {x['available_units']} {x['stock_status']})")
     if brief["cross_sell"]:
         x = brief["cross_sell"]
-        lines.append(f"One cross-sell to offer after the main order: {x['sku_id']} {x['product']} "
-                     f"× {x['suggested_qty']} ({x['kind']}). Why: {x['reason']}")
+        lines.append(f"One more product to suggest after their order, as a natural suggestion: "
+                     f"{x['sku_id']} {x['product']} × {x['suggested_qty']}. Why: {x['reason']}")
     for u in brief["unavailable_usuals"]:
         alts = ", ".join(a["product"] for a in u["alternatives"]) or "none"
         lines.append(f"Not available now: {u['product']} ({u['stock_status']}). Alternatives: {alts}.")

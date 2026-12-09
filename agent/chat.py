@@ -21,7 +21,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from agent.conversation import DEFAULT_PROMPT, Conversation, detect_english
+from agent.conversation import DEFAULT_PROMPT, Conversation, turn_language
 from agent.data_loader import get_store
 from agent.llm.base import LLMError
 from agent.llm.registry import MODELS, has_key
@@ -96,7 +96,7 @@ def main() -> None:
                 print(json.dumps(session.order.summary(), ensure_ascii=False, indent=2, default=str))
                 continue
             try:
-                turn = conv.respond(said, "English" if detect_english(said) else None)
+                turn = conv.respond(said, turn_language(said))
             except LLMError as exc:
                 print(f"  [model error: {exc}]")
                 continue

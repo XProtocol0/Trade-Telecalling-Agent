@@ -6,8 +6,8 @@ Every rule the agent follows is listed in [docs/rules_and_guardrails.md](docs/ru
 
 **Status:** Phases 0–2 are done: setup, the data and deterministic core, and the check of
 Sarvam, the chosen vendor ([docs/model_comparison.md](docs/model_comparison.md)). Phase 3, the
-text-mode agent with whole-call tests, is done ([docs/call_tests.md](docs/call_tests.md)). Next is
-Phase 4, voice.
+text-mode agent with whole-call tests, is done ([docs/call_tests.md](docs/call_tests.md)). Phase 4,
+voice, is in progress ([docs/voice.md](docs/voice.md)).
 
 ## Setup
 
@@ -15,7 +15,7 @@ Requires Python 3.11 or newer. Docker is not used.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e '.[dev,llm]'
+.venv/bin/pip install -e '.[dev,llm]'      # add ,voice for the voice call (Phase 4)
 cp .env.example .env      # API keys are only needed from Phase 2 onwards
 ```
 
@@ -28,6 +28,8 @@ point `MARICO_WORKBOOK` at it. It is git-ignored.
 |---|---|
 | `.venv/bin/python -m agent.data_loader --report docs/data_quality_report.md` | Loads the workbook into `data/marico.db` and writes the data-quality report |
 | `.venv/bin/python -m agent.context R003` | Prints the call brief the agent would use for a retailer (`--json` for everything) |
+| `.venv/bin/python -m agent.voice.server` | Voice call in the browser at http://localhost:7860 (needs `pip install -e '.[voice]'`) |
+| `.venv/bin/python -m evals.voice_smoke --scenario CS04` | Automated voice call: the simulated retailer speaks real audio; scored like Phase 3 |
 | `.venv/bin/python -m agent.chat R003` | Talk to the agent in the terminal: you play the retailer (`--tools` shows tool calls; nothing is saved unless `--save`) |
 | `.venv/bin/python -m evals.run_call_eval` | Whole calls against a simulated retailer: CS01–CS19 and the 6 surprise scenarios (`--oracle` runs offline; `--langs` for other languages) |
 | `.venv/bin/python -m evals.run_llm_eval` | Checks the Sarvam chat models on 139 cases in 9 languages (needs `SARVAM_API_KEY`; `--oracle` runs offline) |

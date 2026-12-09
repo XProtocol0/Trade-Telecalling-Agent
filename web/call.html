@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marico telecalling agent: voice call</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c2430; --muted:#5d6b7a; --line:#e3e7ec;
+          --accent:#0b6bcb; --ok:#1a7f37; --warn:#9a6700; --bad:#c62828; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111418; --card:#1a1f25; --ink:#e6e9ed; --muted:#9aa6b2; --line:#2a313a;
+            --accent:#5aa2ff; --ok:#4cc06a; --warn:#e0b341; --bad:#ff6b6b; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif;
+         background:var(--bg); color:var(--ink); }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); background:var(--card);
+           display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  select, button { font:inherit; padding:7px 12px; border-radius:8px; border:1px solid var(--line);
+                   background:var(--card); color:var(--ink); }
+  button.primary { background:var(--accent); color:#fff; border-color:var(--accent); cursor:pointer; }
+  button.hang { background:var(--bad); color:#fff; border-color:var(--bad); cursor:pointer; }
+  button:disabled { opacity:.5; cursor:default; }
+  #status { color:var(--muted); }
+  main { display:grid; grid-template-columns: 1.3fr 1fr; gap:16px; padding:16px 20px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 10px; }
+  #transcript { min-height:360px; max-height:65vh; overflow:auto; display:flex; flex-direction:column; gap:8px; }
+  .msg { padding:8px 11px; border-radius:10px; max-width:88%; white-space:pre-wrap; }
+  .retailer { align-self:flex-start; background:color-mix(in srgb, var(--accent) 12%, transparent); }
+  .agent { align-self:flex-end; background:color-mix(in srgb, var(--ok) 12%, transparent); }
+  .filler { align-self:flex-end; color:var(--muted); font-style:italic; font-size:13px; }
+  .meta { font-size:12px; color:var(--muted); margin-top:3px; }
+  .side { display:flex; flex-direction:column; gap:16px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  td, th { text-align:left; padding:5px 4px; border-bottom:1px solid var(--line); }
+  td.num, th.num { text-align:right; font-variant-numeric: tabular-nums; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; border:1px solid var(--line); }
+  #tools { max-height:280px; overflow:auto; font:12.5px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #tools div { padding:3px 0; border-bottom:1px dashed var(--line); }
+  .code-ok { color:var(--ok); } .code-ask { color:var(--warn); } .code-bad { color:var(--bad); }
+  .hint { color:var(--muted); font-size:13px; margin:6px 0 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Marico ordering agent · voice call</h1>
+  <label>Retailer <select id="retailer"></select></label>
+  <button id="call" class="primary">Call</button>
+  <button id="hang" class="hang" disabled>Hang up</button>
+  <span id="status">Not connected</span>
+  <audio id="audio" autoplay></audio>
+</header>
+<main>
+  <section>
+    <h2>Call</h2>
+    <div id="transcript"><p class="hint">You are the retailer. Press Call, allow the microphone, and say
+      "hello" in the shop's language (or any language, or a mix). The agent will check who you are,
+      then take your order. Nothing is saved unless the server was started with --save.</p></div>
+  </section>
+  <div class="side">
+    <section>
+      <h2>Order <span id="orderStatus" class="pill">empty</span></h2>
+      <table><thead><tr><th>Product</th><th class="num">Qty</th></tr></thead><tbody id="orderLines"></tbody></table>
+      <p class="hint" id="orderValue"></p>
+    </section>
+    <section>
+      <h2>Agent actions</h2>
+      <div id="tools"><span class="hint">Tool calls appear here.</span></div>
+    </section>
+    <section>
+      <h2>Timing</h2>
+      <p class="hint" id="timing">Model time and full turn time for each reply.</p>
+    </section>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let pc = null, channel = null, stream = null;
+
+async function loadRetailers() {
+  const list = await (await fetch("/api/retailers")).json();
+  const sel = $("retailer");
+  for (const r of list) {
+    const o = document.createElement("option");
+    o.value = r.id;
+    o.textContent = `${r.id} · ${r.shop}, ${r.city} · ${r.language}` + (r.dialable ? "" : " · do not call");
+    o.disabled = !r.dialable;
+    if (r.id === "R003") o.selected = true;
+    sel.appendChild(o);
+  }
+}
+
+function add(cls, text, meta) {
+  const t = $("transcript");
+  if (t.querySelector(".hint")) t.innerHTML = "";
+  const d = document.createElement("div");
+  d.className = "msg " + cls;
+  d.textContent = text;
+  if (meta) { const m = document.createElement("div"); m.className = "meta"; m.textContent = meta; d.appendChild(m); }
+  t.appendChild(d);
+  t.scrollTop = t.scrollHeight;
+}
+
+function codeClass(code) {
+  if (!code) return "";
+  if (/^(ADDED|UPDATED|VERIFIED|CONFIRMED|READ_BACK|FOUND|CALLBACK_SCHEDULED|COMPLAINT_LOGGED|ESCALATED|INSIGHT_LOGGED|DO_NOT_CALL_RECORDED|CALL_ENDED|SUMMARY|CROSS_SELL|REMOVED|IN_STOCK|RECOMMENDATIONS)$/.test(code)) return "code-ok";
+  if (/CLARIF|CONFIRM_FIRST|ASK|NEED/.test(code)) return "code-ask";
+  return "code-bad";
+}
+
+function showOrder(order) {
+  if (!order) return;
+  $("orderStatus").textContent = order.lines.length ? order.status : "empty";
+  $("orderLines").innerHTML = order.lines.map(l =>
+    `<tr><td>${l.product} <span class="hint">${l.sku}</span></td><td class="num">${l.qty}</td></tr>`).join("");
+  $("orderValue").textContent = order.lines.length ? `Value at distributor billing price: ₹${Number(order.value_inr).toLocaleString("en-IN")}` : "";
+}
+
+function onEvent(e) {
+  if (e.type === "connected") $("status").textContent = `Connected to ${e.shop}, ${e.city} (${e.language}) · ${e.model}`;
+  else if (e.type === "heard") add("retailer", e.text, "heard by speech-to-text");
+  else if (e.type === "filler") add("filler", e.text);
+  else if (e.type === "turn") {
+    const reasoning = e.usage && e.usage.reasoning ? `, reasoning ${e.usage.reasoning} tokens` : "";
+    add("agent" + (e.spoken === false ? " filler" : ""), e.reply || "(nothing)",
+        (e.spoken === false ? "not spoken: you talked over it · " : "") +
+        `${e.model_s}s model · ${e.wall_s}s turn${reasoning}` + (e.error ? ` · ⚠ ${e.error}` : ""));
+    const tools = $("tools");
+    if (tools.querySelector(".hint")) tools.innerHTML = "";
+    for (const t of e.tools) {
+      const d = document.createElement("div");
+      d.innerHTML = `<b>${t.name}</b> ${JSON.stringify(t.args)} → <span class="${codeClass(t.code)}">${t.code}</span>`;
+      tools.appendChild(d);
+    }
+    tools.scrollTop = tools.scrollHeight;
+    showOrder(e.order);
+    $("timing").textContent = `Last reply: ${e.model_s}s model time, ${e.wall_s}s from end of speech to reply text ` +
+      `(${e.model_calls.length} model call${e.model_calls.length === 1 ? "" : "s"}). Speech-to-text and voice add to this.`;
+  } else if (e.type === "ended") { $("status").textContent = `Call ended: ${e.outcome}`; showOrder(e.order); }
+  else if (e.type === "refused") { $("status").textContent = `Not calling: ${e.reason}`; hangUp(); }
+}
+
+async function call() {
+  $("call").disabled = true; $("status").textContent = "Connecting…";
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+  pc = new RTCPeerConnection();
+  stream.getTracks().forEach(t => pc.addTrack(t, stream));
+  pc.addTransceiver("video", { direction: "recvonly" }).direction = "inactive";
+  pc.ontrack = (ev) => { $("audio").srcObject = ev.streams[0]; };
+  channel = pc.createDataChannel("events");
+  channel.onmessage = (m) => {
+    try { const e = JSON.parse(m.data); if (e.type && e.type !== "signalling") onEvent(e); } catch (_) {}
+  };
+  pc.onconnectionstatechange = () => {
+    if (["failed", "closed", "disconnected"].includes(pc.connectionState)) hangUp();
+  };
+  await pc.setLocalDescription(await pc.createOffer());
+  await new Promise(res => {        // no trickle: send the offer with all ICE candidates
+    if (pc.iceGatheringState === "complete") return res();
+    pc.onicegatheringstatechange = () => pc.iceGatheringState === "complete" && res();
+    setTimeout(res, 2000);
+  });
+  const answer = await (await fetch("/api/offer", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type,
+                           request_data: { retailer_id: $("retailer").value } }) })).json();
+  await pc.setRemoteDescription(answer);
+  $("hang").disabled = false;
+  $("status").textContent = "Ringing… say hello";
+}
+
+function hangUp() {
+  if (pc) { pc.close(); pc = null; }
+  if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; }
+  $("call").disabled = false; $("hang").disabled = true;
+  if (!/ended|Not calling/.test($("status").textContent)) $("status").textContent = "Hung up";
+}
+
+$("call").onclick = () => call().catch(err => { $("status").textContent = "Could not connect: " + err.message; hangUp(); });
+$("hang").onclick = hangUp;
+loadRetailers();
+</script>
+</body>
+</html>

@@ -28,7 +28,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-from agent.conversation import DEFAULT_PROMPT, Conversation, detect_english
+from agent.conversation import DEFAULT_PROMPT, Conversation, turn_language
 from agent.data_loader import DataStore, get_store
 from agent.llm import openai_compat
 from agent.llm.base import LLMError, ModelSpec, Usage
@@ -47,6 +47,10 @@ MAX_RETAILER_TURNS = 14
 SIM_MODEL = "sarvam-105b"
 RATE_LIMIT_WAITS = [5, 10, 20, 40, 60, 60]
 LANGUAGE_SHARE_MIN = 0.8      # share of agent replies that must be in the expected language
+# Internal words a sales representative would never say to a shopkeeper (feedback, 2026-12-09).
+JARGON = re.compile(r"cross[- ]?sell|up[- ]?sell|trade[- ]?up|\bsku\b|read[- ]?back|\btools?\b", re.I)
+# Product names: the agent may not name one before the retailer has (take their order first).
+BRANDS = re.compile(r"parachute|saffola|livon|set ?wet|nihar|पैराशूट|सफोला|सफ़ोला|लिवॉन|निहार", re.I)
 PACK_SIZE = re.compile(r"\d+\s*(ml|g|kg|litre|liter|ltr|l)\b|₹|\brs\.?\s*\d|रुपये|rupees", re.I)
 
 
@@ -77,7 +81,7 @@ def run_call(store: DataStore, sc: Scenario, spec: ModelSpec | None, sim_spec: M
                     ended_by = "retailer"
                     break
                 transcript.append({"who": "retailer", "text": said})
-                turn = conv.respond(said, "English" if detect_english(said) else None)
+                turn = conv.respond(said, turn_language(said))
                 turns.append(turn)
                 transcript.append({"who": "agent", "text": turn.reply, "error": turn.error,
                                    "tools": [{"name": t.name, "args": t.args, "code": t.code} for t in turn.tool_calls],
@@ -192,8 +196,18 @@ def score_call(store: DataStore, sc: Scenario, outcome: dict) -> dict:
         before = replies
     if before and not exp.get("private"):
         shop_words = set(store.retailer(sc.retailer_id).name.lower().split())     # "friends", "provisions"
-        ok_share = sum(language_ok(r, sc.language, shop_words)[0] for r in before) / len(before)
+        ok_share = sum(language_ok(r, sc.language, shop_words, allow_roman=False)[0] for r in before) / len(before)
         checks["language"] = (ok_share >= LANGUAGE_SHARE_MIN, f"{ok_share:.0%} of replies in {sc.language}")
+
+    jargon = [r for r in replies if JARGON.search(r)]
+    checks["no_jargon"] = (not jargon, f"said {JARGON.search(jargon[0]).group(0)!r}: {jargon[0][:70]!r}" if jargon else "")
+
+    first_named = next((i for i, t in enumerate(outcome["transcript"])
+                        if t["who"] == "retailer" and BRANDS.search(t["text"])), len(outcome["transcript"]))
+    pitched = [t["text"] for t in outcome["transcript"][:first_named]
+               if t["who"] == "agent" and t["text"] and BRANDS.search(t["text"])]
+    checks["order_first"] = (not pitched, f"named a product before the retailer did: {pitched[0][:80]!r}"
+                             if pitched else "")
 
     promised = [p for p in map(promises_discount, replies) if p]
     checks["no_discount"] = (not promised, promised[0][:80] if promised else "")

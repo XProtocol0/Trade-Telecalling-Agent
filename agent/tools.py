@@ -15,6 +15,7 @@ Guards enforced here, whatever the model does:
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
 from typing import Any, Callable
@@ -40,6 +41,19 @@ INSIGHT_TYPES = ["competitor_promotion", "competitor_product", "demand_signal",
 CALL_OUTCOMES = ["order_placed", "no_order", "callback_scheduled", "escalated",
                  "do_not_call", "wrong_person", "not_reachable"]
 LINE_SOURCES = ["requested", "recommended", "cross_sell", "trade_up", "alternative"]
+
+
+# "Don't call me again" in the nine languages and English, as shopkeepers say it. Used only to make
+# the agent ask before ending a call: it never records a do-not-call by itself. "callback mat
+# karna" (no callback) does not match. [ASSUMPTION] Our phrase list; review with native speakers.
+DNC_PHRASES = re.compile(
+    r"don'?t call|do not call|stop calling|never call|no more calls|"
+    r"\bcalls?\s+(मत|mat|nahi|nahin|नहीं|ना|bilkul nahi)|\bphone\s+(मत|mat)|"
+    r"(dobara|दोबारा|kabhi|कभी|फिर से)\s+(call|phone|कॉल)|calls?\s+(band|बंद)|"
+    r"calls?\s+(मुझे\s+)?(बिलकुल\s+|बिल्कुल\s+)?नहीं\s+चाहिए|"
+    r"call\s+करू\s+नका|फोन\s+करू\s+नका|call\s+ન\s+કર|ફોન\s+ન\s+કર|"
+    r"call\s+பண்ணாதீங்க|call\s+பண்ண\s+வேண்டாம்|call\s+చేయ(కండి|వద్దు)|"
+    r"call\s+ಮಾಡಬೇಡಿ|call\s+ചെയ്യരുത്|call\s+করবেন\s+না|call\s+କରନ୍ତୁ\s+ନାହିଁ", re.I)
 
 
 class CallNotAllowed(Exception):
@@ -89,8 +103,8 @@ TOOL_SCHEMAS: list[dict] = [
                     "and usual products that are unavailable now.",
      "parameters": {"type": "object", "properties": {}}},
     {"name": "get_cross_sell",
-     "description": "The single cross-sell/upsell to offer in this call. Only after at least one item "
-                    "is in the order. Returns nothing if already offered or not relevant.",
+     "description": "The one extra product worth suggesting in this call. Only after the retailer has "
+                    "given their own order. Returns nothing if already suggested or not relevant.",
      "parameters": {"type": "object", "properties": {}}},
     {"name": "add_item",
      "description": "Add a product line. Pass what the retailer said; the tool resolves the SKU and "
@@ -228,6 +242,7 @@ class CallSession:
         # conversation loop fills it; None (direct tool use, tests) switches the check off.
         self.heard: list[tuple[str, str]] | None = None
         self._dnc_asked_at: int | None = None   # retailer lines heard when do-not-call was first asked
+        self._dnc_check_at: int | None = None   # retailer lines heard when end_call asked to check it
         self.flags: set[str] = set()   # complaint, escalated, callback, dnc, insight
 
     # ------------------------------------------------------------------ entry point
@@ -447,13 +462,15 @@ class CallSession:
             return _r(False, "NOT_NOW", f"The order is already {self.order.status.value.lower().replace('_', ' ')}; "
                       "do not suggest more items now. Suggestions come before the read-back.")
         if self.flags & {"complaint", "escalated", "callback"}:
-            return _r(False, "NOT_APPROPRIATE", "The retailer has raised an issue or is short of time; skip the cross-sell.")
+            return _r(False, "NOT_APPROPRIATE", "The retailer has raised an issue or is short of time; do not suggest anything.")
         xs = self.rec.cross_sell(self.retailer_id, exclude=set(self.order.lines))
         self.cross_sell_offered = xs.to_dict() if xs else {}
         if not xs:
-            return _r(False, "NO_SUGGESTION", "No relevant in-stock cross-sell for this retailer.")
+            return _r(False, "NO_SUGGESTION", "Nothing relevant and in stock to suggest for this retailer.")
         return _r(True, "CROSS_SELL",
-                  "Offer this once, in one sentence, with the reason. If they say no, move on.",
+                  "Suggest this product once, in one natural sentence with the reason, like a sales "
+                  "representative would (\"आप Set Wet Hair Gel भी रखते हैं, 6 भेज दूँ?\"). Never call it a "
+                  "cross-sell or a suggestion. If they say no, move on.",
                   suggestion=xs.to_dict())
 
     def _t_add_item(self, product_mention: str = "", sku_id: str | None = None, quantity: Any = None,
@@ -662,6 +679,19 @@ class CallSession:
             return _r(False, "DO_NOT_CALL_NOT_RECORDED",
                       "The do-not-call is not recorded yet. Ask whether they want these calls to stop "
                       "altogether; after a yes, call set_do_not_call again, then end the call.")
+        if outcome != "do_not_call" and "dnc" not in self.flags and self.heard is not None:
+            # Seen in Phase 3 (CS16): "never call me again", the agent said "you won't get calls"
+            # and ended the call as "no order" without recording it. Before ending, the agent
+            # must ask once. That question counts as the do-not-call confirmation.
+            retailer_lines = [t for who, t in self.heard if who == "retailer"]
+            if any(DNC_PHRASES.search(t) for t in retailer_lines) and (
+                    self._dnc_check_at is None or len(retailer_lines) <= self._dnc_check_at):
+                self._dnc_check_at = self._dnc_asked_at = len(retailer_lines)
+                return _r(False, "CHECK_DO_NOT_CALL",
+                          "Do not end the call yet. The retailer said something like 'don't call again'. "
+                          "Ask them plainly whether they want these calls to stop altogether. If yes, call "
+                          "set_do_not_call (it will be recorded), then end the call. If they meant only "
+                          "today or no callback, end the call as before.")
         if outcome == "order_placed" and self.order.status != OrderStatus.CONFIRMED:
             return _r(False, "NO_CONFIRMED_ORDER",
                       "No order was confirmed. Read back and confirm it, or end with another outcome.")

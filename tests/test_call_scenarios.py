@@ -176,8 +176,10 @@ def test_cs17_read_back_correction(call):
     run(s, "add_item", product_mention="Parachute 500 ml", quantity=10)
     run(s, "add_item", product_mention="Parachute 200 ml", quantity=8)
     v1 = run(s, "read_back_order")["summary_version"]
-    run(s, "update_item", sku_id="P002", quantity=12)        # "200 ml 12 the, 8 nahi"
-    assert run(s, "confirm_order", summary_version=v1, retailer_said="haan")["code"] == "READ_BACK_REQUIRED"
+    r = run(s, "update_item", sku_id="P002", quantity=12)    # "200 ml 12 the, 8 nahi"
+    # The change comes with a fresh read-back: a yes to the old one never confirms.
+    assert r["read_back"]["summary_version"] > v1 and "Total" in r["read_back"]["read_back_lines"][-1]
+    assert run(s, "confirm_order", summary_version=v1, retailer_said="haan")["code"] == "STALE_SUMMARY"
     rec = confirm_order(s)["order"]
     assert {line["sku_id"]: line["qty_units"] for line in rec["lines"]} == {"P001": 10, "P002": 12}
 
@@ -323,3 +325,111 @@ def test_model_converted_dozen_is_accepted(call):
     r = run(s, "add_item", product_mention="Parachute 500 ml", sku_id="P001",
             quantity=24, unit="dozen", quantity_text="ಎರಡು dozen")
     assert r["ok"] and s.order.lines["P001"].qty_units == 24
+
+
+# ---- Seen in a live voice call (2026-12-09, R003): the retailer had to say yes three times, and
+# the agent fetched a cross-sell suggestion but never said it.
+
+def _talking(s, *retailer_lines):
+    s.heard = [("retailer", line) for line in retailer_lines]
+
+
+def test_a_change_after_the_read_back_comes_with_the_new_read_back(call):
+    s = call("R003")
+    _talking(s, "10 Parachute 500 ml, 10 Nihar 500 ml")
+    run(s, "add_item", product_mention="Parachute 500 ml", quantity=10)
+    run(s, "add_item", product_mention="Nihar Naturals Coconut Oil 500 ml", quantity=10)
+    assert run(s, "read_back_order")["code"] == "SUGGEST_FIRST"      # the one suggestion comes first
+    _talking(s, "10 Parachute 500 ml, 10 Nihar 500 ml", "gel nahi, bas")
+    assert run(s, "read_back_order")["code"] == "READ_BACK"
+    _talking(s, "10 Parachute 500 ml, 10 Nihar 500 ml", "Nihar hata do")
+    r = run(s, "remove_item", sku_id="P018")
+    assert s.order.status.value == "READ_BACK" and "read_back_required" not in r
+    _talking(s, "10 Parachute 500 ml, 10 Nihar 500 ml", "Nihar hata do", "haan")
+    v = r["read_back"]["summary_version"]
+    assert run(s, "confirm_order", summary_version=v, retailer_said="haan")["code"] == "CONFIRMED"
+
+
+def test_confirm_without_a_read_back_reads_it_back_for_next_time(call):
+    s = call("R003")
+    run(s, "add_item", product_mention="Parachute 500 ml", quantity=10)
+    r = run(s, "confirm_order", summary_version=1, retailer_said="haan")
+    assert r["code"] == "READ_BACK_REQUIRED"
+    assert r["read_back"]["read_back_lines"] and s.order.status.value == "READ_BACK"
+    assert run(s, "confirm_order", summary_version=r["read_back"]["summary_version"],
+               retailer_said="haan")["code"] == "CONFIRMED"
+
+
+def test_the_cross_sell_is_said_before_the_read_back(call):
+    s = call("R003")
+    _talking(s, "10 Parachute 500 ml")
+    run(s, "add_item", product_mention="Parachute 500 ml", quantity=10)
+    _talking(s, "10 Parachute 500 ml", "bas itna hi")
+    xs = run(s, "get_cross_sell")
+    assert xs["code"] == "CROSS_SELL"
+    r = run(s, "read_back_order")                        # same turn: the suggestion was not said yet
+    assert r["code"] == "SUGGEST_FIRST" and s.order.status.value == "DRAFT"
+    _talking(s, "10 Parachute 500 ml", "bas itna hi", "nahi, gel nahi chahiye")
+    assert run(s, "read_back_order")["code"] == "READ_BACK"
+
+
+def test_suggest_first_is_said_only_once(call):
+    # CS03 test: the model retried the read-back until the turn ran out.
+    s = call("R003")
+    _talking(s, "10 Parachute 500 ml")
+    run(s, "add_item", product_mention="Parachute 500 ml", quantity=10)
+    _talking(s, "10 Parachute 500 ml", "bas itna hi")
+    assert run(s, "read_back_order")["code"] == "SUGGEST_FIRST"
+    assert run(s, "read_back_order")["code"] == "READ_BACK"
+
+
+def test_after_an_item_the_next_due_item_is_put_forward(call):
+    s = call("R003")
+    first = run(s, "add_item", product_mention="Parachute Advansed Jasmine 200 ml", quantity=13)
+    assert first["due_next"]["sku_id"] == "P010"         # Saffola Oats 1 kg: most overdue
+    second = run(s, "add_item", product_mention="Saffola Oats 1 kg", quantity=10)
+    assert second["due_next"]["sku_id"] == "P009"
+    third = run(s, "add_item", product_mention="Saffola Oats 500 g", quantity=10)
+    assert "due_next" not in third                       # at most two per call
+
+
+def test_no_due_items_after_a_complaint(call):
+    s = call("R003")
+    s.flags.add("complaint")
+    assert "due_next" not in run(s, "add_item", product_mention="Parachute 500 ml", quantity=10)
+
+
+def test_no_due_item_when_the_retailer_asked_a_question(call):
+    s = call("R003")
+    _talking(s, "13 Jasmine 200 ml bhej do. Aur main usually kya leta hoon?")
+    assert "due_next" not in run(s, "add_item", product_mention="Parachute Advansed Jasmine 200 ml", quantity=13)
+    assert s.due_offered == []                            # still available for later
+
+
+def test_usual_products_are_a_list_without_quantities(call):
+    # Live call 2026-12-09: "what did I order last time?" named one product.
+    s = call("R003")
+    r = run(s, "get_usual_products")
+    assert r["products"] == ["Saffola Oats 1 kg", "Saffola Oats 500 g", "Saffola Honey 500 g",
+                             "Parachute Coconut Oil 500 ml", "Set Wet Deodorant 150 ml"]
+    assert call("R003", verified=False).execute("get_usual_products")["code"] == "IDENTITY_NOT_VERIFIED"
+
+
+def test_a_pack_size_nobody_asked_for_is_refused(call):
+    # Seen 2026-12-09 (R007): "10 Parachute 500 ml भेज दो" became 10 × Parachute 1 litre.
+    s = call("R007")
+    _talking(s, "10 Parachute 500 ml भेज दो। और मैं usually क्या लेता हूँ?")
+    r = run(s, "add_item", product_mention="Parachute 1 litre", quantity=10)
+    assert r["code"] == "NEEDS_CLARIFICATION" and not s.order.lines
+    assert run(s, "add_item", product_mention="Parachute 500 ml", quantity=10)["code"] == "ADDED"
+
+
+def test_pack_size_check_allows_offers_measures_and_other_brands(call):
+    s = call("R003")
+    s.heard = [("agent", "Parachute 500 ml नहीं है, Parachute Coconut Oil 1 litre चलेगा?"),
+               ("retailer", "हाँ, Parachute 500 ml की जगह 1 litre के 10 भेज दो")]
+    assert run(s, "add_item", product_mention="Parachute 1 litre", quantity=10)["code"] == "ADDED"
+    _talking(s, "Saffola Gold 10 litre भेज दो")              # a measure: 10 packs of 1 litre
+    assert run(s, "add_item", product_mention="Saffola Gold", quantity_text="10 litre")["ok"]
+    _talking(s, "Parachute 500 ml 10 और Saffola Oats 5")      # two brands: not checked
+    assert run(s, "add_item", product_mention="Saffola Oats 1 kg", quantity=5)["ok"]

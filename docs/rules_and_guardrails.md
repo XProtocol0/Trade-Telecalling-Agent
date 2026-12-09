@@ -74,6 +74,7 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | 4.12 | Native-script digits (१५, ௧௫ …) and number, unit and "last time" words in the nine languages' own scripts ("ढाई दर्जन", "બે ડઝન", "போன தடவை") are understood. | Saaras writes code-mixed speech in native script | Code: `quantity_native.py` |
 | 4.13 | If speech recognition is unsure about a product or quantity, ask again or offer two options. After more than 2 failed attempts, offer a callback from a person. | CS18 | Code: `note_unclear_speech` |
 | 4.14 | **A quantity is accepted only if someone said it:** the retailer in their last 3 turns, or the agent in the line the retailer just agreed to. "Same as last time" needs the retailer to have said "last time". Phrases are read whole ("दो दर्जन" = 24; "1 L" is a pack size, not 1 piece; "10 peti" is 10 boxes, not 10 pieces). Otherwise the agent must ask. | Phase 2: a model added 6 for "same as last time" (34), 4 for "40" | Code: `tools._unheard_quantity`, `quantity.heard_quantities` |
+| 4.16 | "A bit more / less than last time" is not "the same as last time": if the retailer's line with "last time" also says more or less, "same as last time" is refused and the agent asks for the exact number. | Phase 7 (CS11): "पिछले बार से थोड़ा ज़्यादा" was passed on as "पिछली बार जितना" and 6 was added | Code: `tools._unheard_quantity`, `quantity.asks_more_or_less` |
 | 4.15 | If the quantity phrase and the number the model passes disagree, ask. If only one is understood, use it. An ambiguous phrase wins over a number. | "ek-do darjan" with 12 → ask | Code: `tools._parse_qty` |
 
 **[ASSUMPTION]** The number words for the nine languages other than Hindi and English are best-effort and need a native-speaker review.
@@ -94,6 +95,9 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | 5.8 | Order value uses `Distributor_Billing_Price_INR`. MRP is for reference only. | Data rule | Code |
 | 5.9 | **No order without a read-back.** Confirming is impossible until the full order and total have been read back. | Requirement 10; CS01 | Code: `Order.confirm` |
 | 5.10 | **Any change after the read-back cancels that read-back.** The full order must be read back again. | CS04, CS17, Surprise | Code |
+| 5.10a | A change made after the read-back comes back with the new read-back already done, so the summary the agent says next is the one a yes confirms. If the agent tries to confirm an order that hasn't been read back, the tool does the read-back for it and asks for the yes again. (Live call 2026-12-09: the agent summarised a changed order in its own words, and the retailer had to say yes three times.) | Surprise: quantity changed midway | Code: `CallSession._follow_up` |
+| 5.10b | **A pack size nobody asked for is refused.** When the retailer's line names one brand and a pack size, an item of that brand in another size is refused unless the agent had just offered that size. (Seen 2026-12-09: "10 Parachute 500 ml" became 10 × 1 litre, with a made-up "500 ml is not available".) | Never a wrong line | Code: `CallSession._unheard_pack` |
+| 5.10c | If the retailer names a product with a number and the agent replies without touching the order, it is asked once to add it (or say why not) before the reply is given. Only when the line points to one product. | Never miss an item | Code: `Conversation._missed_item` |
 | 5.11 | Confirmation is tied to the exact version that was read back. An older version is rejected. | CS17 | Code: `summary_version` |
 | 5.12 | Confirm only after a clear, explicit yes. The retailer's words are stored with the order. | Requirement 10 | Prompt + Code stores the words |
 | 5.13 | An empty order cannot be read back or confirmed. | — | Code |
@@ -115,6 +119,9 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | 6.3 | Show at most 5 due products, most urgent and most valuable first (urgency × value). The agent suggests them one or two at a time. | Code + Prompt |
 | 6.4 | **How much (option C, "cover the cycle and refill an empty shelf"):** (sales until the next order + refill buffer if they likely ran out) × trend, at least MOQ, at most stock. The buffer is the days they were probably out of stock, capped at one cycle. The trend is last ÷ previous order, limited to ±10%. | Code: `Recommender.suggest_quantity` |
 | 6.5 | A suggested quantity is an anchor, not a push: "pichhli baar 6 liye the, is baar 7 bhej doon?" The retailer decides. | Prompt |
+| 6.5a | After an item is added, the tool result names the next due item not yet in the order (`due_next`), and the agent asks about it with a quantity instead of a bare "anything else?". At most 2 per call; none after a complaint, escalation or callback request, or once the cross-sell is made. (Live call 2026-12-09: no due item was ever suggested.) | Code: `CallSession._suggest_due`; Prompt |
+| 6.5b | If the retailer asks what they ordered last time or usually buy, the agent calls `get_usual_products` and names their 5 main products (by monthly value) as a list, without quantities. It is a tool rather than part of the brief: when the list was in the brief, the agent read it out before the retailer had ordered. The data has a last-order date per product, not whole orders, so "last order" alone gave one product (live call 2026-12-09). | Code: `_t_get_usual_products`; Prompt |
+| 6.5c | No due-item hint when the retailer's line has a question mark: their question is answered first. | Code: `_suggest_due` |
 | 6.6 | A product the retailer has never bought is suggested at a trial quantity of 3. | Code: `TRIAL_QTY` |
 | 6.7 | Alternatives for an out-of-stock product are in stock, in the same category, and ranked: same product in another pack, then same brand, then closest pack size. At most 2. | Code: `Recommender.alternatives` |
 | 6.8 | Products the retailer usually buys that are unavailable today are listed in the brief with alternatives, so the agent isn't caught out. | Code |
@@ -138,6 +145,7 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | 7.5 | Only in-stock products that are not already in the order. | — | Code |
 | 7.6 | Prefer a product the retailer already buys, then one from a preferred brand. | Relevance | Code |
 | 7.7 | Offer it once, in one sentence, with the reason. Accept a no immediately. | CS14 | Prompt; checked by the call tests |
+| 7.8 | **The suggestion comes before the read-back, in code.** The read-back is refused (`SUGGEST_FIRST`) until the suggestion has been made and the retailer has answered: if the agent never asked for it, the read-back step fetches it; if it was fetched this turn, the agent must say it first. (Live call 2026-12-09: the suggestion was fetched and the order read back in the same reply, so it was never said.) | CS14 | Code: `_t_read_back_order`; refused once only, so a model that thinks the retailer said no can't loop |
 
 | Tag | What is offered |
 |---|---|
@@ -174,7 +182,7 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 
 ---
 
-## 10. Conversation behaviour (prompt `system_v3.md`, checked by the Phase 3 call tests)
+## 10. Conversation behaviour (prompt `system_v4.md`, checked by the Phase 3 call tests)
 
 | # | Rule | Why |
 |---|---|---|
@@ -195,6 +203,11 @@ The agent **never guesses a quantity**. Either the number is certain, or it asks
 | 10.14 | Take the retailer's order first. After identity is confirmed, ask what they need; don't mention their last order, due items or anything to buy until they have given their order (or ask for suggestions). Then suggest due items one at a time, then the one extra product. | Feedback 2026-12-09; checked by `order_first` in the call tests |
 | 10.15 | Talk like a sales representative: never say internal words such as cross-sell, upsell, trade-up, SKU, tool or read-back. | Feedback 2026-12-09 ("Ek cross-sell bhi suggest kar sakta hoon"); checked by `no_jargon` |
 | 10.16 | Hindi is written in Devanagari, never romanised, because the voice reads Devanagari far better. | Live voice call 2026-12-09 |
+| 10.19 | **When we don't know the retailer's language** (no usable value in the workbook), open in the main language of the shop's state (right for 95 of 100 shops in the data), else Hindi, and tell the model it is a guess. | Phase 7 | Code: `languages.call_language`, `CallSession.language_note` |
+| 10.20 | **When the retailer speaks another Indian language** than we expected, the call switches to it: read from the script of their words (Tamil letters are Tamil; Hindi vs Marathi needs a telling word), or from what speech-to-text reports when it runs without a hint. The agent can also switch when asked (`set_language`). A switch away from the workbook's language is logged (`language_update`), and the next call opens in it. | Phase 7: language unknown or the record wrong | Code: `Conversation._track_language`, `set_language`, `OutcomeStore.learned_language` |
+| 10.21 | **By voice, speech-to-text starts every call on auto-detect, and gets a language hint only once the language is settled.** Told the wrong language, Saaras translates into it (Tamil came back as Hindi), which would hide a wrong record. A switch away from the expected language needs Saaras to be confident (≥ 0.95) and the words to be in that script (two words, or one telling word); a low-confidence or wrong-script transcript changes nothing. The hint is set once the retailer's language is heard, or after 2 turns for a language from the workbook. The voice switches language with the conversation. | Phase 7 test `evals/results/langid-20261209-140402`: auto-detect right on 127/139 short lines; at ≥ 0.95 confidence, 123 right and 1 wrong (non-English) | Code: `agent/voice/server.py`, `AgentBrain._heard_language`, `_sync_language` |
+| 10.22 | **A language we don't take orders in** (Punjabi, Urdu, or Assamese on voice, which has no Assamese voice): ask whether Hindi or English is fine; if not, escalate (`language_not_supported`) and end politely, without promising when or in which language someone will call. Punjabi, which the model and Sarvam's voice can speak, is used for that one exchange. | Phase 7 | Code: `_track_language`, `escalate_to_human`; Prompt v4 |
+| 10.23 | A reply in a different script from the language the retailer is speaking is asked for again once, in the right language (extends the English check in 10.12). A goodbye in the wrong language is replaced with a fixed one. | Phase 7: the agent answered a Punjabi speaker in Punjabi when told to use Hindi | Code: `Conversation._wrong_language` |
 | 10.13 | Never say something was noted, recorded, added, scheduled or escalated unless the tool was called for it in the same turn. | Phase 3: "complaint दर्ज कर ली", "scheme note कर लिया" with no tool call |
 
 ---

@@ -39,7 +39,6 @@ from pipecat.processors.aggregators.llm_response_universal import (
 )
 from pipecat.services.sarvam.stt import SarvamSTTService
 from pipecat.services.sarvam.tts import SarvamTTSService
-from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.request_handler import (
     SmallWebRTCPatchRequest,
@@ -59,7 +58,8 @@ from agent.llm.registry import MODELS
 from agent.outcomes import OutcomeStore
 from agent.scheduler import is_dialable
 from agent.tools import CallNotAllowed, CallSession
-from agent.voice.brain import AgentBrain
+from agent.languages import VOICE_SUPPORTED
+from agent.voice.brain import LANGUAGE_CODES, AgentBrain, LanguageTap
 
 WEB_DIR = Path(__file__).resolve().parents[2] / "web"
 DEFAULT_MODEL = "sarvam-105b-conv"   # Phase 3: about 4x faster per turn; the tools catch its riskiest mistakes
@@ -68,10 +68,6 @@ SPEAKER = "shubh"                    # [ASSUMPTION] a neutral male voice; change
 END_OF_TURN_SILENCE_S = 0.6          # [ASSUMPTION] 0.8 -> 0.6 on 2026-12-09: no cut-offs with Bulbul speech; real
                                      # shopkeepers pause longer mid-sentence, so watch for cut-offs on real calls
 
-LANGUAGE_CODES = {"Hindi": Language.HI, "Marathi": Language.MR, "Gujarati": Language.GU,
-                  "Tamil": Language.TA, "Telugu": Language.TE, "Kannada": Language.KN,
-                  "Malayalam": Language.ML, "Bengali": Language.BN, "Odia": Language.OR,
-                  "English": Language.EN_IN}
 
 
 def keyterms(store) -> list[str]:
@@ -89,23 +85,34 @@ class Options:
     end_silence_s = END_OF_TURN_SILENCE_S
 
 
-async def run_call(connection, retailer_id: str, opts: Options) -> None:
+async def run_call(connection, retailer_id: str, opts: Options, language_mode: str | None = None) -> None:
+    """language_mode: None to use what we know of the shop's language; "unknown" to call as if
+    the workbook had none (agent.languages: guess from the state, speech-to-text auto-detects)."""
     store = get_store()
     tmp = None if opts.save else tempfile.TemporaryDirectory()
     outcomes = OutcomeStore() if opts.save else OutcomeStore(Path(tmp.name) / "call.db", Path(tmp.name) / "out")
     try:
-        session = CallSession(store, retailer_id, outcomes, clock=datetime.now)
+        session = CallSession(store, retailer_id, outcomes, clock=datetime.now,
+                              language="unknown" if language_mode == "unknown" else None)
     except CallNotAllowed as exc:
         connection.send_app_message({"type": "refused", "reason": str(exc)})
         return
+    session.restrict_languages(VOICE_SUPPORTED)
     language = session.language
+    # Speech-to-text starts on auto-detect, even when we trust the record: told the wrong language,
+    # Saaras translates into it (Tamil "anuppunga" came back as Hindi "भेजो"), which would hide a
+    # wrong record. Auto-detect was right 91% of the time on short lines, and its confident answers
+    # almost always (evals/results/langid-20261209-140402). Once the retailer's language is
+    # confirmed (or after 2 turns for a trusted record), the brain sets it as the hint.
+    stt_language = None
     conv = Conversation(session, opts.model)
     key = os.environ["SARVAM_API_KEY"]
 
     transport = SmallWebRTCTransport(webrtc_connection=connection,
                                      params=TransportParams(audio_in_enabled=True, audio_out_enabled=True))
     stt = SarvamSTTService(api_key=key, mode="codemix", keyterms=keyterms(store),
-                           settings=SarvamSTTService.Settings(model="saaras:v4", language=LANGUAGE_CODES[language]))
+                           settings=SarvamSTTService.Settings(
+                               model="saaras:v4", language=LANGUAGE_CODES[stt_language] if stt_language else None))
     tts = SarvamTTSService(api_key=key, settings=SarvamTTSService.Settings(
         model=TTS_MODEL, voice=opts.speaker, language=LANGUAGE_CODES[language]))
     context = LLMContext()
@@ -124,16 +131,21 @@ async def run_call(connection, retailer_id: str, opts: Options) -> None:
                                 ensure_ascii=False, default=str) + "\n")
         connection.send_app_message(event)
 
-    brain = AgentBrain(conv, on_event=on_event)
+    tap = LanguageTap()
+    brain = AgentBrain(conv, on_event=on_event, tap=tap, stt_language=stt_language,
+                       stt_settings=SarvamSTTService.Settings, tts_settings=SarvamTTSService.Settings)
 
-    pipeline = Pipeline([transport.input(), stt, turns.user(), brain, tts, transport.output(), turns.assistant()])
+    pipeline = Pipeline([transport.input(), stt, tap, turns.user(), brain, tts, transport.output(),
+                         turns.assistant()])
     task = PipelineTask(pipeline, params=PipelineParams(enable_metrics=True))
 
     @transport.event_handler("on_client_connected")
     async def _connected(transport, client):
         r = store.retailer(retailer_id)
         connection.send_app_message({"type": "connected", "retailer": retailer_id, "shop": r.name,
-                                     "city": r.city, "language": language, "model": opts.model})
+                                     "city": r.city, "language": language, "model": opts.model,
+                                     "language_source": session.language_source,
+                                     "stt": stt_language or "auto-detect"})
 
     @transport.event_handler("on_client_disconnected")
     async def _disconnected(transport, client):
@@ -171,9 +183,10 @@ def create_app(opts: Options) -> FastAPI:
     async def offer(request: dict, background: BackgroundTasks):
         data = request.get("request_data") or request.get("requestData") or {}
         retailer_id = data.get("retailer_id", "R003")
+        language_mode = data.get("language_mode")
 
         async def start(connection):
-            background.add_task(run_call, connection, retailer_id, opts)
+            background.add_task(run_call, connection, retailer_id, opts, language_mode)
 
         fields = {k: request.get(k) for k in ("sdp", "type", "pc_id", "restart_pc")}
         answer = await handler.handle_web_request(SmallWebRTCRequest(**fields, request_data=data), start)

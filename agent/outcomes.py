@@ -15,7 +15,7 @@ from pathlib import Path
 from agent import config
 
 EVENT_KINDS = {"callback", "complaint", "escalation", "do_not_call", "market_insight",
-               "call_summary", "wrong_person", "unclear_speech"}
+               "call_summary", "wrong_person", "unclear_speech", "language_update"}
 
 OUTCOME_SCHEMA = """
 CREATE TABLE IF NOT EXISTS orders (
@@ -105,6 +105,12 @@ class OutcomeStore:
 
     def dnc_retailers(self) -> set[str]:
         return {e["retailer_id"] for e in self.events("do_not_call")}
+
+    def learned_language(self, retailer_id: str) -> str | None:
+        """The language the retailer actually spoke on their latest call, when it differed from
+        the workbook (see CallSession.switch_language)."""
+        events = self.events("language_update", retailer_id)
+        return events[-1]["language"] if events else None
 
     def pending_callbacks(self) -> dict[str, datetime]:
         """Latest requested callback time per retailer."""

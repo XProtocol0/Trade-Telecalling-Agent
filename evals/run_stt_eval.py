@@ -40,7 +40,7 @@ RESULTS_DIR = Path(__file__).parent / "results"
 SARVAM = "https://api.sarvam.ai"
 LANG_CODES = {"Hindi": "hi-IN", "Marathi": "mr-IN", "Gujarati": "gu-IN", "Tamil": "ta-IN",
               "Telugu": "te-IN", "Kannada": "kn-IN", "Malayalam": "ml-IN", "Bengali": "bn-IN",
-              "Odia": "od-IN", "Assamese": "as-IN", "English": "en-IN"}
+              "Odia": "od-IN", "Assamese": "as-IN", "English": "en-IN", "Punjabi": "pa-IN"}
 TTS_LANGS = set(LANG_CODES) - {"Assamese"}
 STT_INR_PER_MIN = 0.49          # Sarvam pay-as-you-go speech to text, sarvam.ai/api-pricing, 2026-12-08
 

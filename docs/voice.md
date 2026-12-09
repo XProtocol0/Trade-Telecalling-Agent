@@ -158,6 +158,66 @@ in the interrupted turn stayed in the order. Interrupted turns are now logged an
 spoken". Talking over the agent's voice mid-sentence is handled by Pipecat (it stops speaking)
 but has not been tested deliberately.
 
+## When we don't know the retailer's language (Phase 7, 2026-12-09)
+
+Two cases: the workbook has no usable language for a shop, or it has the wrong one (the shop
+changed hands, or someone else answers).
+
+**Which language to open in** (`agent/languages.py`): the language the retailer used on an earlier
+call if it differed from the record, else the workbook's, else the main language of the shop's
+state, else Hindi. The state guess matches the workbook for 95 of 100 shops; the 5 misses are
+Hindi-speaking shops in Mumbai. When it's a guess, the model is told so.
+
+**Following the retailer.** If the retailer speaks another Indian language, the call switches to
+it: the conversation, the voice, the quantity words, and speech-to-text. The language is read
+from the script of their words (Tamil letters are Tamil; Hindi and Marathi share Devanagari, so a
+telling word such as "आहे" or "है" decides), and, by voice, from what Saaras reports. The retailer
+can also just ask ("Tamil में बोलिए"), and the agent calls `set_language`. A switch away from the
+workbook is logged (`language_update`), so the next call opens in the right language and the
+master data can be corrected.
+
+**Speech-to-text: why every call now starts on auto-detect.** We tested Saaras on the 139
+Phase 2 test lines, without a hint and with a wrong one (`evals.run_language_id_eval`,
+`evals/results/langid-20261209-140402`, about ₹4):
+
+| | Result |
+|---|---|
+| No hint: language reported correctly | 127 of 139 (91%). All correct in Hindi, English, Gujarati, Kannada, Marathi and Telugu. Misses: Malayalam 5/14, Bengali 3/14, Odia 3/14, Tamil 1/14, all short lines that are mostly product names |
+| Its confidence on those | Right answers: median 1.0; 123 of 127 at 0.95 or more. Wrong answers: 2 of 12 at 0.95 or more, one of them "English", which we never take from Saaras |
+| Told the wrong language (Hindi) | **It translates into Hindi.** Tamil "anuppunga" came back as "भेजो", Telugu as "भेज दीजिए". The transcript looks like a Hindi speaker, so a wrong record can't be seen |
+
+So a call starts on auto-detect. A switch away from the expected language needs a confident
+report (≥ 0.95) and words in that script; anything weaker changes nothing, and if the model
+answers in the wrong script anyway it is asked to say it again in the call's language. Once the
+retailer's language is heard (or after 2 turns for a language from the workbook), speech-to-text
+gets it as a hint, which transcribes better (Phase 2).
+
+**Languages we don't take orders in.** Punjabi and Urdu, and Assamese by voice (Bulbul has no
+Assamese voice): the agent asks whether Hindi or English is fine; if not, it escalates
+(`language_not_supported`) and ends politely, without promising when or in which language
+someone will call. Punjabi is used for that one exchange, because the model and Sarvam's voice
+can speak it; we don't take orders in it because there is no Punjabi quantity word list or
+native-speaker review.
+
+**Results.**
+
+| Test | Result |
+|---|---|
+| L1 unknown, Chennai shop (guess Tamil, right), text ×4 | 4/4 pass, no language change logged |
+| L2 unknown, Mumbai shop (guess Marathi, retailer speaks Hindi), text ×4, voice ×2 | 6/6 pass. By voice the first run switched only on the second line ("Ganesh Kirana Store. बोलिए।" had one Devanagari word); after adding one-telling-word lines, on the first |
+| L3 record says Hindi, retailer speaks Bengali, text ×4, voice ×1 | 5/5 pass. By voice: switched voice and speech-to-text on the first Bengali line |
+| L4 retailer speaks only Punjabi, text ×4 | 4/4 pass: asked whether Hindi or English works, escalated, no order. The first two runs answered in Punjabi while the voice would still have been set to Hindi, and promised a Punjabi speaker "today"; after the fix the voice follows, and nothing is promised |
+| Regression: 25 Hindi scenarios (text), S1–S6 in Tamil and Bengali (text), S1 and CS04 in Hindi (voice) | 24/25 (CS11, a quantity bug fixed since: rule 4.16), 12/12, 2/2 |
+
+Try it: on the call page choose **Language: unknown (test)**, or in text
+`.venv/bin/python -m agent.chat R007 --language unknown`. Whole-call tests:
+`.venv/bin/python -m evals.run_call_eval --scenarios L1,L2,L3,L4`.
+
+**Not covered:** romanised lines carry no script, so "Parachute bhej do" can't tell Hindi from
+Marathi; the voice path doesn't have this problem (Saaras writes native script). The language
+word lists are ours [ASSUMPTION]. A shop that speaks two languages could flip the "learned"
+language from call to call.
+
 ## Not done in Phase 4 (left for later)
 
 - **Voice in Gujarati, Telugu, Kannada, Malayalam and Odia.** Tested in text (Phase 3), not by

@@ -150,4 +150,71 @@ def test_no_greeting_once_the_retailer_has_spoken(call):
     brain, events = _brain(call(), [{"text": "जी, बताइए।"}], silent_pickup_s=0.2)
     asyncio.run(run_test(brain, frames_to_send=[LLMContextFrame(_context("हैलो?")), SleepFrame(sleep=0.5)],
                          expected_down_frames=[LLMFullResponseStartFrame, LLMTextFrame, LLMFullResponseEndFrame]))
-    assert [e["type"] for e in events] == ["heard", "turn"]
+    assert [e["type"] for e in events if e["type"] != "language"] == ["heard", "turn"]
+
+
+def _tap(language, probability):
+    from agent.voice.brain import LanguageTap
+    tap = LanguageTap()
+    tap.language, tap.probability = language, probability
+    return tap
+
+
+REPLY = [LLMFullResponseStartFrame, LLMTextFrame, LLMFullResponseEndFrame]
+
+
+def test_a_wrong_record_is_caught_on_the_first_line(call):
+    from pipecat.frames.frames import STTUpdateSettingsFrame, TTSUpdateSettingsFrame
+    from pipecat.transcriptions.language import Language
+    s = call("R003", verified=False)                        # recorded Hindi; they answer in Tamil
+    brain, events = _brain(s, [{"text": "வணக்கம், Friends Provisions தானே?"}])
+    brain.tap = _tap("Tamil", 0.99)                         # Saaras, auto-detect, confident
+    assert brain.stt_language is None                        # every call starts on auto-detect
+    down, up = asyncio.run(run_test(
+        brain, frames_to_send=[LLMContextFrame(_context("வணக்கம், சொல்லுங்க"))],
+        expected_down_frames=[TTSUpdateSettingsFrame, *REPLY], expected_up_frames=[STTUpdateSettingsFrame]))
+    assert down[0].delta.language == Language.TA and up[0].delta.language == Language.TA
+    assert s.language == "Tamil"
+    assert [e for e in events if e["type"] == "language"][0]["voice"] == "Tamil"
+
+
+class _Taps:
+    """Stands in for LanguageTap, reporting one (language, confidence) per retailer turn."""
+    def __init__(self, *reports):
+        self.reports, self.i = list(reports), -1
+
+    @property
+    def language(self):
+        self.i += 1
+        return self.reports[self.i][0]
+
+    @property
+    def probability(self):
+        return self.reports[self.i][1]
+
+
+def test_an_unsure_wrong_script_transcript_changes_nothing(call):
+    # Seen in the Phase 7 test: Malayalam heard as Marathi (confidence 0.43), in Devanagari.
+    from pipecat.frames.frames import STTUpdateSettingsFrame
+    s = call("R016", verified=False)
+    assert s.language == "Malayalam"
+    brain, events = _brain(s, [{"text": "ശരി, പറയൂ."}, {"text": "ശരി."}])
+    brain.tap = _Taps(("Marathi", 0.43), ("Malayalam", 0.99))
+    _, up = asyncio.run(run_test(
+        brain, frames_to_send=[LLMContextFrame(_context("Parachute 500 ml 2 डझन देऊ")), SleepFrame(sleep=0.2),
+                               LLMContextFrame(_context("Parachute 500 ml 2 डझन देऊ", "അതെ, പറയൂ"))],
+        expected_down_frames=REPLY * 2, expected_up_frames=[STTUpdateSettingsFrame]))
+    assert s.language == "Malayalam" and brain.stt_language == "Malayalam"
+    # The first (unsure) turn changed nothing; the second (sure) one settled speech-to-text.
+    assert [e.get("stt") for e in events if e["type"] == "language"] == ["Malayalam"]
+
+
+def test_unknown_language_starts_on_auto_detect_and_settles_on_what_was_heard(call):
+    from pipecat.frames.frames import STTUpdateSettingsFrame
+    from pipecat.transcriptions.language import Language
+    s = call("R010", verified=False, language="unknown")    # Chennai: Tamil guess
+    brain, _ = _brain(s, [{"text": "வணக்கம்!"}])
+    brain.tap = _tap("Tamil", 1.0)
+    _, up = asyncio.run(run_test(brain, frames_to_send=[LLMContextFrame(_context("வணக்கம், சொல்லுங்க"))],
+                                 expected_down_frames=REPLY, expected_up_frames=[STTUpdateSettingsFrame]))
+    assert up[0].delta.language == Language.TA and brain.stt_language == "Tamil"

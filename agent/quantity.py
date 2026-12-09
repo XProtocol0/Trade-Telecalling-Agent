@@ -521,6 +521,12 @@ def mentions_last_order(text: str) -> bool:
             or any(f" {p} " in padded for p in SAME_PHRASES))
 
 
+def asks_more_or_less(text: str) -> bool:
+    """True if the speech asks for more or less ("थोड़ा ज़्यादा", "kam"): with a last-order
+    marker that is "a bit more than last time", not "the same as last time"."""
+    return any(tok in MORE_WORDS or tok in LESS_WORDS for tok in normalise_text(text).split())
+
+
 # --------------------------------------------------------------------------- unit resolution
 
 

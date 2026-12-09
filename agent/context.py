@@ -79,22 +79,20 @@ def full_brief(store: DataStore, retailer_id: str, rec: Recommender | None = Non
     }
 
 
-def render_brief(brief: dict) -> str:
-    """Compact text version for the LLM system prompt."""
+def render_brief(brief: dict, language_note: str | None = None) -> str:
+    """Compact text version for the LLM system prompt. language_note: set when we are not sure of
+    the retailer's language (CallSession.language_note)."""
     lines = [f"Retailer {brief['retailer_id']}: {brief['shop_name']}, {brief['city']} "
              f"(language: {brief['preferred_language']}"
              + (f", greet as '{brief['greet_as']}'" if brief.get("greet_as") else "") + ")"]
+    if language_note:
+        lines.append(f"Language: {language_note}")
     if "usual_products" not in brief:
         lines.append("Identity not yet confirmed: do not mention purchases, orders or prices.")
         return "\n".join(lines)
     lines.append(f"{brief['outlet_type']}, {brief['segment']} segment, distributor {brief['distributor_id']}. "
                  f"Orders every ~{brief['purchase_frequency_days']} days, typical order "
                  f"₹{brief['typical_order_value_inr']:,.0f}. Preferred brands: {', '.join(brief['preferred_brands'])}.")
-    lo = brief["last_order"]
-    if lo["items"]:
-        items = ", ".join(f"{i['product']} × {i['last_qty']}" for i in lo["items"])
-        lines.append(f"Most recent order ({lo['days_ago']} days ago, for your reference; do not bring it up "
-                     f"before they have given their order): {items}.")
     if brief["recommended_now"]:
         lines.append("Usually due now (suggested qty, capped by stock). Suggest these only after they "
                      "have given their own order, one at a time:")

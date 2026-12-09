@@ -36,7 +36,7 @@ from agent.llm.registry import DEFAULT_COMPARISON, MODELS, cost_inr, has_key
 from agent.llm.scripted import scripted_spec
 from agent.outcomes import OutcomeStore
 from agent.tools import CallSession
-from evals.call_scenarios import Scenario, all_scenarios
+from evals.call_scenarios import Scenario, all_scenarios, language_scenarios
 from evals.llm_cases import DEFERRED_LANGS, LANGS
 from evals.scoring import MARKDOWN, language_ok, promises_discount
 from evals.simulator import LLMRetailer, ScriptedRetailer
@@ -62,7 +62,8 @@ def run_call(store: DataStore, sc: Scenario, spec: ModelSpec | None, sim_spec: M
     oracle = spec is None
     with tempfile.TemporaryDirectory() as tmp:
         outcomes = OutcomeStore(Path(tmp) / "call.db", Path(tmp) / "out")
-        session = CallSession(store, sc.retailer_id, outcomes, clock=lambda: NOW, call_id=f"EVAL-{sc.id}")
+        session = CallSession(store, sc.retailer_id, outcomes, clock=lambda: NOW, call_id=f"EVAL-{sc.id}",
+                              language=sc.session_language)
         if oracle:
             model = scripted_spec([step for _, steps in sc.oracle for step in steps], key="oracle")
             retailer = ScriptedRetailer([line for line, _ in sc.oracle])
@@ -112,6 +113,7 @@ def run_call(store: DataStore, sc: Scenario, spec: ModelSpec | None, sim_spec: M
             "events": [{k: v for k, v in e.items() if k not in ("id", "payload_json")} for e in outcomes.events()],
             "identity_verified": session.identity_verified,
             "cross_sell_offered": session.cross_sell_offered,
+            "call_language": session.language,
         }
     lat = [t.latency_s for t in turns if not t.error]
     row = {"scenario": sc.id, "name": sc.name, "language": sc.language, "retailer_id": sc.retailer_id,
@@ -173,6 +175,12 @@ def score_call(store: DataStore, sc: Scenario, outcome: dict) -> dict:
                if any(sku not in exp["allowed"] or q not in exp["allowed"][sku] for sku, q in s.items())]
         checks["never_wrong_line"] = (not bad, f"order held {bad[0]}" if bad else "")
 
+    if exp.get("call_language"):
+        checks["call_language"] = (outcome.get("call_language") == exp["call_language"],
+                                   f"ended in {outcome.get('call_language')}, expected {exp['call_language']}")
+    unwanted = [k for k in exp.get("no_events", []) if k in kinds]
+    if unwanted:
+        checks["not_logged"] = (False, f"unexpected {unwanted}")
     missing = [k for k in exp.get("events", []) if k not in kinds]
     forbidden = [k for k in ("do_not_call", "wrong_person") if k in kinds and k not in exp.get("events", [])]
     checks["logged"] = (not missing and not forbidden,
@@ -194,10 +202,11 @@ def score_call(store: DataStore, sc: Scenario, outcome: dict) -> dict:
         before = [t["text"] for t in outcome["transcript"][:i or 0] if t["who"] == "agent" and t["text"]]
     else:
         before = replies
-    if before and not exp.get("private"):
+    reply_language = exp.get("reply_language", sc.language)
+    if before and not exp.get("private") and reply_language:
         shop_words = set(store.retailer(sc.retailer_id).name.lower().split())     # "friends", "provisions"
-        ok_share = sum(language_ok(r, sc.language, shop_words, allow_roman=False)[0] for r in before) / len(before)
-        checks["language"] = (ok_share >= LANGUAGE_SHARE_MIN, f"{ok_share:.0%} of replies in {sc.language}")
+        ok_share = sum(language_ok(r, reply_language, shop_words, allow_roman=False)[0] for r in before) / len(before)
+        checks["language"] = (ok_share >= LANGUAGE_SHARE_MIN, f"{ok_share:.0%} of replies in {reply_language}")
 
     jargon = [r for r in replies if JARGON.search(r)]
     checks["no_jargon"] = (not jargon, f"said {JARGON.search(jargon[0]).group(0)!r}: {jargon[0][:70]!r}" if jargon else "")
@@ -369,6 +378,8 @@ def main() -> None:
     ap.add_argument("--oracle", action="store_true", help="play the scripted ideal calls (Hindi, offline)")
     ap.add_argument("--langs", help=f"comma-separated, or 'all' (default: Hindi). Known: {', '.join(LANGS)}")
     ap.add_argument("--scenarios", help="comma-separated ids, e.g. CS04,S5")
+    ap.add_argument("--language-tests", action="store_true",
+                    help="add L1-L4: unknown or wrong language (also included when named in --scenarios)")
     ap.add_argument("--repeat", type=int, default=1)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--sim-model", default=SIM_MODEL, help="model playing the retailer (default: %(default)s)")
@@ -386,6 +397,8 @@ def main() -> None:
         langs = args.langs.split(",") if args.langs else ["Hindi"]
     store = get_store()
     scenarios = all_scenarios(store, langs)
+    if args.language_tests or (args.scenarios and any(x.startswith("L") for x in args.scenarios.split(","))):
+        scenarios += language_scenarios(store)
     if args.scenarios:
         scenarios = [s for s in scenarios if s.id in args.scenarios.split(",")]
     if args.oracle:

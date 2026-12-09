@@ -75,6 +75,11 @@ agent says it as an anchor, not a push: "पिछली बार 6 लिए �
 against a median typical order value of **₹6,118**. The rule reproduces what shops normally
 order without inflating it.
 
+**When the due items are suggested:** after the retailer's own items, one at a time. Each time an
+item is added, the system names the next due item not yet in the order, and the agent asks about
+it with its quantity instead of a bare "anything else?". At most two per call, and none once the
+retailer says that's all.
+
 ## 4. When to cross-sell
 
 **Exactly one extra product per call, and only when:**
@@ -94,7 +99,8 @@ order without inflating it.
 
 It is offered once, in one sentence with the reason, the way a sales representative would say it
 ("आप Set Wet Hair Gel भी रखते हैं, 6 भेज दूँ?"). The word "cross-sell" is never used. A no is
-accepted immediately. **On the snapshot day 71 of 97 shops had a suggestion, worth a median
+accepted immediately. The order cannot be read back until the suggestion has been made and
+answered; this is checked in code, not left to the model. **On the snapshot day 71 of 97 shops had a suggestion, worth a median
 ₹608, about 11% of their typical order.**
 
 ## 5. When to escalate to a human
@@ -106,6 +112,7 @@ accepted immediately. **On the snapshot day 71 of 97 shops had a suggestion, wor
 | Discount, scheme, credit or price negotiation | Nothing promised; escalated to the sales representative; the order can continue at list price |
 | Speech not understood more than twice | Offer a callback from a person |
 | Retailer upset, or a question outside the agent's scope | Escalated |
+| A language we don't take orders in (Punjabi, Urdu; Assamese by voice) | Ask whether Hindi or English works; if not, escalate so a person calls back, with nothing promised about when or in which language |
 | Wrong person on the line | Nothing disclosed; call ended and logged |
 | "Don't call me again" | Confirmed with the retailer, then recorded permanently; never inferred from "not today" or "no callback" |
 

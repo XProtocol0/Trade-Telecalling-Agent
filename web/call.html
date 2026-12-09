@@ -48,6 +48,8 @@
 <header>
   <h1>Marico ordering agent · voice call</h1>
   <label>Retailer <select id="retailer"></select></label>
+  <label title="Call as if we did not know the shop's language">Language
+    <select id="langmode"><option value="">as recorded</option><option value="unknown">unknown (test)</option></select></label>
   <button id="call" class="primary">Call</button>
   <button id="hang" class="hang" disabled>Hang up</button>
   <span id="status">Not connected</span>
@@ -120,7 +122,10 @@ function showOrder(order) {
 }
 
 function onEvent(e) {
-  if (e.type === "connected") $("status").textContent = `Connected to ${e.shop}, ${e.city} (${e.language}) · ${e.model}`;
+  if (e.type === "connected") $("status").textContent = `Connected to ${e.shop}, ${e.city} (${e.language}` +
+      (e.language_source && e.language_source !== "record" ? `, ${e.language_source.replace("_", " ")}` : "") +
+      `; speech-to-text: ${e.stt}) · ${e.model}`;
+  else if (e.type === "language") add("filler", e.voice ? `Voice switched to ${e.voice}` : `Speech-to-text set to ${e.stt}`);
   else if (e.type === "heard") add("retailer", e.text, "heard by speech-to-text");
   else if (e.type === "filler") add("filler", e.text);
   else if (e.type === "turn") {
@@ -165,7 +170,7 @@ async function call() {
   });
   const answer = await (await fetch("/api/offer", { method: "POST", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type,
-                           request_data: { retailer_id: $("retailer").value } }) })).json();
+                           request_data: { retailer_id: $("retailer").value, language_mode: $("langmode").value || null } }) })).json();
   await pc.setRemoteDescription(answer);
   $("hang").disabled = false;
   $("status").textContent = "Ringing… say hello";

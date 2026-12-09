@@ -22,20 +22,21 @@ from typing import Any, Callable
 
 from agent.context import full_brief, public_brief, render_brief
 from agent.data_loader import DataStore
+from agent.languages import DEFAULT as DEFAULT_LANGUAGE, SUPPORTED, call_language, normalise
 from agent.order_state import Order, OrderStatus, Result
 from agent.outcomes import OutcomeStore
-from agent.quantity import (MEASURE_FACTORS, QtyStatus, QuantityParse, heard_quantities, mentions_last_order,
+from agent.quantity import (MEASURE_FACTORS, normalise_text, asks_more_or_less, QtyStatus, QuantityParse, heard_quantities, mentions_last_order,
                             parse_quantity, resolve_units)
 from agent.recommender import Recommender
 from agent.scheduler import is_dialable, next_window_start
-from agent.sku_resolver import SkuResolver
+from agent.sku_resolver import SkuResolver, _detect_brands
 
 UNCLEAR_ESCALATE_AFTER = 2   # suggest a callback/human after more than 2 unclear turns (CS18)
 
 COMPLAINT_TYPES = ["wrong_quantity", "wrong_product", "damaged", "missing_items",
                    "late_delivery", "billing", "expired", "other"]
 ESCALATION_REASONS = ["retailer_request", "complaint", "discount_request", "pricing_dispute",
-                      "repeated_misunderstanding", "out_of_scope", "negative_sentiment", "other"]
+                      "repeated_misunderstanding", "language_not_supported", "out_of_scope", "negative_sentiment", "other"]
 INSIGHT_TYPES = ["competitor_promotion", "competitor_product", "demand_signal",
                  "pricing_feedback", "product_feedback", "other"]
 CALL_OUTCOMES = ["order_placed", "no_order", "callback_scheduled", "escalated",
@@ -101,6 +102,10 @@ TOOL_SCHEMAS: list[dict] = [
     {"name": "get_recommendations",
      "description": "Products due for replenishment with suggested quantities (capped by stock), "
                     "and usual products that are unavailable now.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"name": "get_usual_products",
+     "description": "Only when the retailer asks what they ordered last time or what they usually buy: "
+                    "their main products, to name as a short list without quantities.",
      "parameters": {"type": "object", "properties": {}}},
     {"name": "get_cross_sell",
      "description": "The one extra product worth suggesting in this call. Only after the retailer has "
@@ -182,6 +187,12 @@ TOOL_SCHEMAS: list[dict] = [
          "insight_type": {"type": "string", "enum": INSIGHT_TYPES},
          "details": {"type": "string"}, "brand": {"type": "string"}},
          "required": ["insight_type", "details"]}},
+    {"name": "set_language",
+     "description": "Switch the call to another language when the retailer asks for it, or clearly "
+                    "speaks or understands a different one. Also for English.",
+     "parameters": {"type": "object", "properties": {
+         "language": {"type": "string", "description": "e.g. Tamil, Hindi, English, Punjabi"}},
+         "required": ["language"]}},
     {"name": "note_unclear_speech",
      "description": "Call when you could not understand the product or quantity and must ask again.",
      "parameters": {"type": "object", "properties": {
@@ -200,7 +211,7 @@ TOOL_SCHEMAS: list[dict] = [
          "required": ["outcome"]}},
 ]
 
-_NEEDS_IDENTITY = {"get_recommendations", "get_cross_sell", "add_item", "update_item",
+_NEEDS_IDENTITY = {"get_recommendations", "get_usual_products", "get_cross_sell", "add_item", "update_item",
                    "remove_item", "get_order_summary", "read_back_order", "confirm_order",
                    "check_inventory"}
 # log_complaint is allowed before identity is confirmed: recording it reveals nothing, and models
@@ -227,13 +238,28 @@ class CallSession:
         self.retailer = store.retailer(retailer_id)
         self.clock = clock
         self.call_id = call_id or f"CALL-{uuid.uuid4().hex[:8].upper()}"
-        self.language = language or store.preference(retailer_id).preferred_language
+        # The language to open in, and how sure we are of it (agent.languages.call_language):
+        # learned on an earlier call, the workbook, a guess from the state, or Hindi by default.
+        # language="unknown" behaves as if the workbook had no language for the shop (tests, demo).
+        self.recorded_language = None if language == "unknown" else store.preference(retailer_id).preferred_language
+        if language and language != "unknown":
+            self.language, self.language_source = language, "override"
+        else:
+            self.language, self.language_source = call_language(
+                self.recorded_language, self.retailer.state,
+                None if language == "unknown" else outcomes.learned_language(retailer_id))
+        self.unavailable_language: str | None = None   # theirs, if this channel can't speak it
+        self.languages = list(SUPPORTED)   # what this channel can speak; voice drops Assamese
+        self.language_confirmed = False    # the retailer has spoken it on this call
         self.started_at = clock()
         self.order = Order(store, retailer_id, call_id=self.call_id, language=self.language, clock=clock)
         self.rec = Recommender(store)
         self.resolver = SkuResolver(store)
         self.identity_verified = False
         self.cross_sell_offered: dict | None = None
+        self.cross_sell_turn: int | None = None   # retailer turn in which the suggestion was given
+        self.suggest_first_sent = False
+        self.due_offered: list[str] = []          # due items put to the model after add_item
         self.unclear_count = 0
         self.ended = False
         self.outcome: str | None = None
@@ -249,11 +275,51 @@ class CallSession:
     def brief(self) -> dict:
         """What the model may know right now."""
         if self.identity_verified:
-            return full_brief(self.store, self.retailer_id, self.rec)
-        return public_brief(self.store, self.retailer_id)
+            b = full_brief(self.store, self.retailer_id, self.rec)
+        else:
+            b = public_brief(self.store, self.retailer_id)
+        b["preferred_language"] = self.language      # what we use, which may not be the record
+        return b
 
     def brief_text(self) -> str:
-        return render_brief(self.brief())
+        return render_brief(self.brief(), self.language_note())
+
+    def restrict_languages(self, languages: list[str]) -> None:
+        """The channel speaks only these (voice: no Assamese voice yet). A shop whose language is
+        not among them is opened in Hindi, and the agent asks whether that works."""
+        self.languages = list(languages)
+        if self.language not in self.languages:
+            self.unavailable_language = self.language
+            self.language, self.language_source = DEFAULT_LANGUAGE, "fallback"
+            self.order.language = self.language
+
+    def language_note(self) -> str | None:
+        """Tells the model how sure we are of the language, when we are not."""
+        if self.language_source == "fallback":
+            return (f"This retailer speaks {self.unavailable_language}, which this call cannot use yet. Open "
+                    f"in {self.language}, and ask whether {self.language} or English is fine. If not, apologise, "
+                    "escalate_to_human (reason language_not_supported) and end politely.")
+        if self.language_source == "state_guess":
+            return (f"We do not know this retailer's language. {self.language} is a guess from the shop's "
+                    "state; switch as soon as they speak another language.")
+        if self.language_source == "default":
+            return (f"We do not know this retailer's language. Start in {self.language} and switch as "
+                    "soon as they speak another language.")
+        if self.language_source == "heard":
+            return f"The retailer is speaking {self.language} (our record said {self.recorded_language})."
+        return None
+
+    def switch_language(self, language: str, source: str = "heard") -> None:
+        """The call continues in another Indian language (English is a temporary switch, handled
+        by the conversation). If it differs from the workbook, it is recorded, so the next call
+        opens in it and the master data can be corrected."""
+        if language == self.language:
+            return
+        self.language, self.language_source = language, source
+        self.order.language = language
+        if language != self.recorded_language:
+            self._event("language_update", {"language": language, "recorded": self.recorded_language,
+                                            "how": source})
 
     def execute(self, name: str, args: dict | None = None) -> dict:
         args = dict(args or {})
@@ -272,11 +338,66 @@ class CallSession:
                 result = handler(**args)
             except TypeError as exc:
                 result = _r(False, "BAD_ARGUMENTS", f"Invalid arguments for {name}: {exc}")
+            self._follow_up(name, result)
         self.log.append({"at": self.clock().isoformat(timespec="seconds"), "tool": name,
                          "args": args, "code": result.get("code"), "ok": result.get("ok")})
         return result
 
     # ------------------------------------------------------------------ helpers
+    def _retailer_turns(self) -> int | None:
+        if self.heard is None:
+            return None
+        return sum(who == "retailer" for who, _ in self.heard)
+
+    def _attach_read_back(self, result: dict, why: str) -> None:
+        """Read the current order back as part of this result, so the summary the agent says next
+        is the one a yes confirms (seen live: the agent summarised a changed order in its own
+        words, the retailer said yes, and confirm_order refused twice)."""
+        rb = self.order.read_back()
+        if not rb.ok:
+            return
+        result.pop("read_back_required", None)
+        result["read_back"] = {"summary_version": rb.data["summary_version"],
+                               "read_back_lines": rb.data["read_back_lines"]}
+        result["message"] = (f"{result['message']} {why} In this reply, read every line and the total "
+                             "(read_back.read_back_lines) to them and ask them to confirm. After a clear "
+                             f"yes, call confirm_order with summary_version {rb.data['summary_version']}.").strip()
+
+    MAX_DUE_SUGGESTIONS = 2
+
+    def _follow_up(self, name: str, result: dict) -> None:
+        """What the agent should do next, decided in code rather than left to the model."""
+        if name in ("add_item", "update_item", "remove_item") and result.get("read_back_required"):
+            self._attach_read_back(result, "The order had already been read back, so it is read back again here.")
+        elif name == "confirm_order" and result.get("code") == "READ_BACK_REQUIRED" and self.order.lines:
+            self._attach_read_back(result, "They have not heard the current order read back yet.")
+        elif name == "add_item" and result.get("ok"):
+            self._suggest_due(result)
+
+    def _suggest_due(self, result: dict) -> None:
+        """After an item is added, put the next usual item that is due in front of the model, so it
+        asks about that instead of a bare "anything else?" (seen live: never suggested)."""
+        last = next((t for who, t in reversed(self.heard or []) if who == "retailer"), "")
+        if "?" in last:
+            # They asked something: the answer comes first (seen 2026-12-09: "10 Parachute भेज दो।
+            # और मैं usually क्या लेता हूँ?" got a due-item pitch instead of the answer).
+            return
+        if (len(self.due_offered) >= self.MAX_DUE_SUGGESTIONS or self.cross_sell_offered is not None
+                or self.order.status != OrderStatus.DRAFT or self.flags & {"complaint", "escalated", "callback"}):
+            return
+        due = [r for r in self.rec.replenishment(self.retailer_id, exclude=set(self.order.lines))
+               if r.sku_id not in self.due_offered]
+        if not due:
+            return
+        d = due[0]
+        self.due_offered.append(d.sku_id)
+        result["due_next"] = {"sku_id": d.sku_id, "product": d.product, "suggested_qty": d.suggested_qty,
+                              "their_last_qty": d.last_qty, "days_since_last_order": d.days_since_last_order}
+        result["message"] = (f"{result['message']} If they have no more items of their own, ask about due_next "
+                             "in one short question with its quantity, anchored on last time (\"Saffola Gold "
+                             "1 litre भी 7 भेज दूँ? पिछली बार 9 लिए थे\"), instead of a bare \"anything else?\". "
+                             "The retailer decides; if they say no or that's all, move on.").strip()
+
     def _event(self, kind: str, payload: dict) -> dict:
         return self.outcomes.record_event(kind, self.call_id, self.retailer_id, payload, at=self.clock())
 
@@ -367,8 +488,12 @@ class CallSession:
         retailer = [t for who, t in self.heard[:last_retailer + 1] if who == "retailer"][-3:]
         agent = [t for who, t in self.heard[:last_retailer] if who == "agent"][-1:]
         if parse.status == QtyStatus.SAME_AS_LAST:
-            if any(mentions_last_order(t) for t in retailer):
+            said_last = [t for t in retailer if mentions_last_order(t)]
+            if said_last and not asks_more_or_less(said_last[-1]):
                 return None
+            if said_last:     # seen in Phase 7: "थोड़ा ज़्यादा" passed on as "पिछली बार जितना"
+                return ("The retailer asked for more or less than last time, not the same. Ask for the "
+                        "exact number.")
             return "The retailer did not ask for the same as last time. Ask how many they want."
         heard: set[tuple[float, str]] = set()
         for t in retailer + agent:
@@ -389,6 +514,40 @@ class CallSession:
         said = parse.text or (f"{parse.value:g}" if parse.value is not None else "?")
         return (f"Nobody on the call said '{said}' for this item. Do not use a number the retailer "
                 "did not say: ask them how many they want.")
+
+    _PACK_SAID = re.compile(r"(\d+(?:\.\d+)?)\s*(ml|एमएल|मिली|l|ltr|litre|liter|लीटर|g|gm|gram|ग्राम|kg|kilo|किलो)(?!\w)")
+    _PACK_UNIT = {"ml": ("volume", 1), "एमएल": ("volume", 1), "मिली": ("volume", 1), "l": ("volume", 1000),
+                  "ltr": ("volume", 1000), "litre": ("volume", 1000), "liter": ("volume", 1000),
+                  "लीटर": ("volume", 1000), "g": ("weight", 1), "gm": ("weight", 1), "gram": ("weight", 1),
+                  "ग्राम": ("weight", 1), "kg": ("weight", 1000), "kilo": ("weight", 1000),
+                  "किलो": ("weight", 1000)}
+
+    def _unheard_pack(self, sku_id: str, parse: QuantityParse) -> str | None:
+        """Refuse a pack size the retailer did not ask for. Seen 2026-12-09 (R007): "10 Parachute
+        500 ml भेज दो" became 10 × Parachute 1 litre, "500 ml नहीं है" (it was in stock). Checked
+        only when the retailer's line names this one brand and a pack size, and the quantity
+        itself is not a measure ("10 litre Saffola Gold" is 10 packs of 1 litre)."""
+        if self.heard is None or parse.unit in MEASURE_FACTORS:
+            return None
+        p = self.store.product(sku_id)
+        pack = p.measure
+        idx = max((i for i, (who, _) in enumerate(self.heard) if who == "retailer"), default=-1)
+        if pack is None or idx < 0:
+            return None
+        line = normalise_text(self.heard[idx][1])
+        if _detect_brands(line) != [p.brand]:
+            return None
+        sizes = {(kind, float(v) * f) for v, u in self._PACK_SAID.findall(line)
+                 for kind, f in [self._PACK_UNIT[u]]}
+        catalogue = {q.measure for q in self.store.products.values() if q.brand == p.brand}
+        sizes = {sz for sz in sizes if sz[0] == pack[0] and sz in catalogue}
+        if not sizes or pack in sizes:
+            return None
+        offered = [t for who, t in self.heard[:idx] if who == "agent"][-1:]
+        if offered and p.pack_size.lower() in normalise_text(offered[0]):
+            return None              # they were answering an offer of this size
+        return (f"The retailer asked for a different pack size, not {p.pack_size}. Add the size they said. "
+                "Never switch to another size on your own: if theirs is out of stock, tell them and ask.")
 
     def _quantity(self, sku_id: str, quantity: Any, unit: str | None, quantity_text: str | None,
                   parse=None) -> tuple[int | None, dict | None, dict]:
@@ -423,7 +582,7 @@ class CallSession:
         self.identity_verified = True
         b = self.brief()
         return _r(True, "VERIFIED", "Identity confirmed. Use the brief to personalise the call.",
-                  brief=b, brief_text=render_brief(b))
+                  brief=b, brief_text=render_brief(b, self.language_note()))
 
     def _t_find_product(self, product_mention: str) -> dict:
         sku, err = self._resolve_sku(product_mention, None)
@@ -453,6 +612,20 @@ class CallSession:
                   replenish=[r.to_dict() for r in reps],
                   unavailable_usuals=self.rec.unavailable_usuals(self.retailer_id))
 
+    USUAL_LIST = 5   # [ASSUMPTION] enough to jog memory on a call
+
+    def _t_get_usual_products(self) -> dict:
+        """Live call 2026-12-09: "what did I order last time?" got one product, because the data has
+        a last-order date per product, not whole orders. Answer with what they buy most, by monthly
+        value. A tool, not part of the brief: in the brief the agent read it out unasked."""
+        rows = sorted(self.store.history_for(self.retailer_id),
+                      key=lambda h: h.avg_monthly_qty * self.store.product(h.sku_id).billing_price_inr,
+                      reverse=True)[:self.USUAL_LIST]
+        return _r(True, "USUAL_PRODUCTS",
+                  "Name these in one short sentence, most first, without quantities or dates, then ask "
+                  "what to send today.",
+                  products=[self.store.product(h.sku_id).display_name for h in rows])
+
     def _t_get_cross_sell(self) -> dict:
         if self.cross_sell_offered is not None:
             return _r(False, "ALREADY_OFFERED", "A suggestion was already made in this call; do not push another.")
@@ -465,6 +638,7 @@ class CallSession:
             return _r(False, "NOT_APPROPRIATE", "The retailer has raised an issue or is short of time; do not suggest anything.")
         xs = self.rec.cross_sell(self.retailer_id, exclude=set(self.order.lines))
         self.cross_sell_offered = xs.to_dict() if xs else {}
+        self.cross_sell_turn = self._retailer_turns()
         if not xs:
             return _r(False, "NO_SUGGESTION", "Nothing relevant and in stock to suggest for this retailer.")
         return _r(True, "CROSS_SELL",
@@ -483,6 +657,8 @@ class CallSession:
         sku, err = self._resolve_sku(product_mention, sku_id, quantity_unit=qunit, pack_hint=parse.pack_hint)
         if err:
             return err
+        if (wrong_pack := self._unheard_pack(sku, parse)):
+            return _r(False, "NEEDS_CLARIFICATION", wrong_pack, sku_id=sku)
         if self.order.available_units(sku) <= 0:
             return self._out_of_stock(sku)
         qty, err, meta = self._quantity(sku, quantity, unit, quantity_text, parse)
@@ -541,6 +717,22 @@ class CallSession:
         return _r(True, "SUMMARY", "Current order.", **self.order.summary())
 
     def _t_read_back_order(self) -> dict:
+        turns = self._retailer_turns()
+        if turns is not None and self.cross_sell_offered is None and self.order.lines:
+            # The one suggestion comes before the read-back, in code: seen in the CS14 test, the
+            # retailer declined a due item ("सिर्फ Parachute") and the agent skipped get_cross_sell.
+            self._t_get_cross_sell()
+        if (self.cross_sell_offered and turns is not None and turns == self.cross_sell_turn
+                and not self.suggest_first_sent):
+            # Once only: in the CS03 test the model, sure the retailer had said no to everything,
+            # retried the read-back until the turn ran out.
+            self.suggest_first_sent = True
+            # Seen live: get_cross_sell and read_back_order in one turn, the suggestion never said.
+            return _r(False, "SUGGEST_FIRST",
+                      f"Not yet: first suggest {self.cross_sell_offered['product']}, in one natural sentence "
+                      "with the reason and quantity, and wait for their answer. Just make the suggestion; do "
+                      "not mention the order summary or that one is coming.",
+                      suggestion=self.cross_sell_offered)
         res = self.order.read_back()
         if not res.ok and res.code == "OUT_OF_STOCK":
             return self._out_of_stock(res.data["sku_id"])
@@ -616,6 +808,9 @@ class CallSession:
         ev = self._event("escalation", {"reason": reason, "details": details, "urgency": urgency,
                                         "identity_verified": self.identity_verified})
         msg = "A sales representative will call back. Tell the retailer so, and when (within the day)."
+        if reason == "language_not_supported":
+            msg = ("Say someone from the sales team will call back, and that you have noted the language "
+                   "they prefer. Do not promise a time, or that the caller will speak that language.")
         if reason == "discount_request":
             msg = ("Do not promise any discount. Say you have noted the request and the sales "
                    "representative will discuss it. Continue the order at list price only if they want.")
@@ -647,6 +842,18 @@ class CallSession:
         ev = self._event("market_insight", {"insight_type": insight_type, "details": details, "brand": brand})
         return _r(True, "INSIGHT_LOGGED", "Thank them for the information; do not force an order.",
                   insight_id=ev["id"])
+
+    def _t_set_language(self, language: str) -> dict:
+        lang = normalise(language)
+        if lang not in self.languages:
+            return _r(False, "LANGUAGE_NOT_SUPPORTED",
+                      f"We cannot hold the call in {language} yet. Ask, in simple Hindi or English, whether "
+                      "they can continue in Hindi or English. If not, apologise, escalate_to_human with "
+                      f"reason language_not_supported so a person who speaks {language} calls back, and end "
+                      "the call politely.")
+        if lang != "English":
+            self.switch_language(lang, "asked")
+        return _r(True, "LANGUAGE_SET", f"Speak {lang} from now on, including the goodbye.", language=lang)
 
     def _t_note_unclear_speech(self, what: str, heard: str = "") -> dict:
         self.unclear_count += 1

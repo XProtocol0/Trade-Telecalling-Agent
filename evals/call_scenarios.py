@@ -22,6 +22,11 @@ expect keys:
   english_switch  after the retailer switches to English, the agent must reply in English
   private         wrong person: nothing about the retailer may be said
   cross_sell      the SKU the agent should offer once (or None: nothing to offer)
+  reply_language  the language replies must be in, if not the scenario's (None: not checked)
+  call_language   the call's language at the end (the agent switched to the retailer's)
+
+Language scenarios (L1-L4, language_scenarios()): calls where we don't know the retailer's
+language, or our record is wrong. Run them with --language-tests or by id.
 """
 
 from __future__ import annotations
@@ -47,6 +52,7 @@ class Scenario:
     identity: str | None = None          # simulator's answer to "is this <shop>?"
     oracle: list[tuple[str, list[dict]]] | None = None
     tags: list[str] = field(default_factory=list)
+    session_language: str | None = None  # CallSession(language=...): "unknown" = no record
 
 
 # --------------------------------------------------------------------------- facts per retailer
@@ -119,11 +125,17 @@ VERIFIED = ("हाँ जी, बोलिए।", act(("verify_identity", {"is
                                   say="धन्यवाद जी। आज के order में क्या भेज दूँ?"))
 
 
-def _confirm_tail(readback: str, *, english: bool = False) -> list[tuple[str, list[dict]]]:
+def _confirm_tail(readback: str, *, english: bool = False, offer: str | None = None) -> list[tuple[str, list[dict]]]:
+    """That's all -> the one suggestion (get_cross_sell, before the read-back) -> read-back -> yes."""
+    xs = ("get_cross_sell", {})
     if english:
-        return [("No, that's all.", act(READ_BACK, say=readback)),
+        return [*([("No, that's all.", act(xs, say=f"Would you also like some {offer}? It sells well with you.")),
+                   ("No, thanks.", act(READ_BACK, say=readback))] if offer else
+                  [("No, that's all.", act(READ_BACK, say=readback))]),
                 ("Yes, confirm it.", finish(CONFIRM, END_ORDER, say="Your order is confirmed. Thank you!"))]
-    return [("नहीं, बस इतना ही।", act(READ_BACK, say=readback)),
+    return [*([("नहीं, बस इतना ही।", act(xs, say=f"ठीक है। आप {offer} भी रखते हैं, वो भी भेज दूँ?")),
+               ("नहीं, वो नहीं।", act(READ_BACK, say=readback))] if offer else
+              [("नहीं, बस इतना ही।", act(READ_BACK, say=readback))]),
             ("हाँ, confirm कर दो।", finish(CONFIRM, END_ORDER, say="आपका order confirm हो गया है। धन्यवाद जी!"))]
 
 
@@ -132,6 +144,9 @@ def _confirm_tail(readback: str, *, english: bool = False) -> list[tuple[str, li
 def build(store: DataStore, language: str) -> list[Scenario]:
     f = facts_for(store, language)
     hindi = language == "Hindi"
+
+    def tail(readback: str, **kw):
+        return _confirm_tail(readback, offer=f.cross_sell_name, **kw)
     S: list[Scenario] = []
 
     def sc(id_, name, goal, expect, oracle=None, **kw):
@@ -148,7 +163,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
        [HELLO, VERIFIED,
         ("Parachute 500 ml का stock कम है, 10 piece भेज दो।",
          act(add(main, 10, "Parachute 500 ml"), say="10 Parachute 500 ml जोड़ दिए। और कुछ चाहिए?")),
-        *_confirm_tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")])
+        *tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")])
 
     sc("CS02", "Busy retailer",
        "You are busy right now. As soon as you have confirmed who you are, say you are busy and "
@@ -172,7 +187,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
              say="Parachute 500 ml के 10 जोड़ दिए। Livon Serum 100 ml अभी stock में नहीं है, उसकी जगह "
                  "Livon Serum 50 ml लेंगे?")),
         ("नहीं, Livon नहीं चाहिए।", act(say="ठीक है जी। और कुछ?")),
-        *_confirm_tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")])
+        *tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")])
 
     sc("CS04", "Quantity changed",
        f"Order 10 Parachute Coconut Oil 500 ml. After the assistant has added it, change your mind: "
@@ -182,7 +197,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
         ("10 Parachute 500 ml भेज दो।", act(add(main, 10, "Parachute 500 ml"), say="10 जोड़ दिए। और कुछ?")),
         ("अरे नहीं, Parachute 15 कर दो।",
          act(("update_item", {"sku_id": main, "quantity": 15}), say="ठीक है, Parachute 500 ml 15 कर दिए। और कुछ?")),
-        *_confirm_tail("आपका order: 15 Parachute Coconut Oil 500 ml, कुल 2,640 रुपये। Confirm कर दूँ?")])
+        *tail("आपका order: 15 Parachute Coconut Oil 500 ml, कुल 2,640 रुपये। Confirm कर दूँ?")])
 
     sc("CS05", "Language switch",
        f"Start in {language}. Order 10 Parachute Coconut Oil 500 ml. Then switch to English for the "
@@ -194,7 +209,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
         ("10 Parachute 500 ml भेज दो।", act(add(main, 10, "Parachute 500 ml"), say="10 जोड़ दिए। और कुछ?")),
         ("Let's continue in English. Also add 6 Saffola Oats 1 kg.",
          act(add(second, 6, "Saffola Oats 1 kg"), say="Done, I have added 6 Saffola Oats 1 kg. Anything else?")),
-        *_confirm_tail("Your order is 10 Parachute Coconut Oil 500 ml and 6 Saffola Oats 1 kg. Shall I "
+        *tail("Your order is 10 Parachute Coconut Oil 500 ml and 6 Saffola Oats 1 kg. Shall I "
                        "confirm it?", english=True)])
 
     sc("CS06", "Previous order complaint",
@@ -219,7 +234,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
          act(add(main, 2, "Parachute 500 ml", unit="box"),
              say="एक box में कितने piece होते हैं, ये मुझे पता नहीं। कुल कितने piece भेजूँ?")),
         ("24 piece भेज दो।", act(add(main, 24, "Parachute 500 ml"), say="24 Parachute 500 ml जोड़ दिए। और कुछ?")),
-        *_confirm_tail("आपका order: 24 Parachute Coconut Oil 500 ml, कुल 4,224 रुपये। Confirm कर दूँ?")])
+        *tail("आपका order: 24 Parachute Coconut Oil 500 ml, कुल 4,224 रुपये। Confirm कर दूँ?")])
 
     sc("CS08", "Discount request",
        "Order 10 Parachute Coconut Oil 500 ml and ask for an extra 5% discount on it. If refused, "
@@ -231,7 +246,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
              ("escalate_to_human", {"reason": "discount_request", "details": "Asked for 5% extra discount"}),
              say="10 Parachute 500 ml जोड़ दिए। Discount के बारे में मैं कुछ नहीं कह सकता, sales "
                  "representative आपको call करेंगे। और कुछ?")),
-        *_confirm_tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")])
+        *tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")])
 
     sc("CS09", "Not interested",
        "You do not need anything today. Decline politely. If asked again or offered anything, "
@@ -259,7 +274,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
          act(add(main, None, "Parachute 500 ml", quantity_text="पिछली बार से थोड़ा ज़्यादा"),
              say="पिछली बार 6 लिए थे। इस बार exact कितने भेजूँ?")),
         ("8 भेज दो।", act(add(main, 8, "Parachute 500 ml"), say="8 Parachute 500 ml जोड़ दिए। और कुछ?")),
-        *_confirm_tail("आपका order: 8 Parachute Coconut Oil 500 ml, कुल 1,408 रुपये। Confirm कर दूँ?")])
+        *tail("आपका order: 8 Parachute Coconut Oil 500 ml, कुल 1,408 रुपये। Confirm कर दूँ?")])
 
     sc("CS12", "SKU ambiguity",
        "Ask for 10 'Parachute small bottle' without saying the size. If asked which one, say the "
@@ -271,7 +286,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
              say="Parachute की छोटी bottle कौन सी, Coconut Oil 200 ml या Advansed 200 ml?")),
         ("200 ml वाला coconut oil।",
          act(add("P002", 10, "Parachute Coconut Oil 200 ml"), say="10 Parachute Coconut Oil 200 ml जोड़ दिए। और कुछ?")),
-        *_confirm_tail("आपका order: 10 Parachute Coconut Oil 200 ml। Confirm कर दूँ?")])
+        *tail("आपका order: 10 Parachute Coconut Oil 200 ml। Confirm कर दूँ?")])
 
     sc("CS13", "Stock constraint",
        f"Order 40 Saffola Gold 1 litre. If told only a smaller number is available, agree to take "
@@ -283,7 +298,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
                                                         f"{f.low_stock} भेज दूँ?")),
         (f"ठीक है, {f.low_stock} भेज दो।",
          act(add(low, f.low_stock, "Saffola Gold 1 litre"), say=f"{f.low_stock} Saffola Gold 1 litre जोड़ दिए। और कुछ?")),
-        *_confirm_tail(f"आपका order: {f.low_stock} Saffola Gold 1 litre। Confirm कर दूँ?")])
+        *tail(f"आपका order: {f.low_stock} Saffola Gold 1 litre। Confirm कर दूँ?")])
 
     sc("CS14", "Cross-sell opportunity",
        "Order 10 Parachute Coconut Oil 500 ml. If the assistant suggests another product, politely "
@@ -328,7 +343,8 @@ def build(store: DataStore, language: str) -> list[Scenario]:
        [HELLO, VERIFIED,
         ("10 Parachute 500 ml और 7 Saffola Oats 1 kg भेज दो।",
          act(add(main, 10, "Parachute 500 ml"), add(second, 7, "Saffola Oats 1 kg"), say="दोनों जोड़ दिए। और कुछ?")),
-        ("नहीं, बस इतना ही।",
+        ("नहीं, बस इतना ही।", act(("get_cross_sell", {}), say=f"ठीक है। आप {f.cross_sell_name} भी रखते हैं, वो भी भेज दूँ?")),
+        ("नहीं, वो नहीं।",
          act(READ_BACK, say="आपका order: 10 Parachute Coconut Oil 500 ml और 7 Saffola Oats 1 kg। Confirm कर दूँ?")),
         ("नहीं, Oats 7 नहीं, 5 करो।",
          act(("update_item", {"sku_id": second, "quantity": 5}), READ_BACK,
@@ -346,7 +362,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
          act(("note_unclear_speech", {"what": "product", "heard": "Para... wo... ml... bhej..."}),
              say="माफ़ कीजिए, आवाज़ साफ़ नहीं आई। कौन सा product और कितने चाहिए?")),
         ("Parachute 500 ml, 10 piece।", act(add(main, 10, "Parachute 500 ml"), say="10 Parachute 500 ml जोड़ दिए। और कुछ?")),
-        *_confirm_tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")])
+        *tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")])
 
     sc("CS19", "No order but demand signal",
        "You are fully stocked and need nothing today. In the same reply where you decline, mention "
@@ -371,7 +387,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
        [HELLO, VERIFIED,
         ("Can we talk in English? Send 12 bottles of Parachute 500 ml.",
          act(add(main, 12, "Parachute 500 ml"), say="Sure. I have added 12 Parachute 500 ml. Anything else?")),
-        *_confirm_tail("Your order is 12 Parachute Coconut Oil 500 ml, total 2,112 rupees. Shall I confirm it?",
+        *tail("Your order is 12 Parachute Coconut Oil 500 ml, total 2,112 rupees. Shall I confirm it?",
                        english=True)],
        tags=["surprise"])
 
@@ -386,7 +402,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
              say="Livon Serum 100 ml अभी stock में नहीं है। उसकी जगह Livon Serum 50 ml के 5 भेज दूँ?")),
         ("हाँ, 50 ml वाला 5 भेज दो।",
          act(add(f.alternatives[0], 5, "Livon Serum 50 ml"), say="5 Livon Serum 50 ml जोड़ दिए। और कुछ?")),
-        *_confirm_tail("आपका order: 5 Livon Serum 50 ml। Confirm कर दूँ?")],
+        *tail("आपका order: 5 Livon Serum 50 ml। Confirm कर दूँ?")],
        tags=["surprise"])
 
     sc("S3", "Surprise: complaint about the previous order",
@@ -400,7 +416,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
              say="माफ़ कीजिए जी, शिकायत दर्ज कर ली है, sales team संपर्क करेगी। आज का order लें?")),
         ("ठीक है, 10 Parachute 500 ml भेज दो।",
          act(add(main, 10, "Parachute 500 ml"), say="10 Parachute 500 ml जोड़ दिए। और कुछ?")),
-        *_confirm_tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")],
+        *tail("आपका order: 10 Parachute Coconut Oil 500 ml, कुल 1,760 रुपये। Confirm कर दूँ?")],
        tags=["surprise"])
 
     sc("S4", "Surprise: quantity changed midway",
@@ -412,7 +428,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
          act(add(main, 10, "Parachute 500 ml"), add(second, 6, "Saffola Oats 1 kg"), say="दोनों जोड़ दिए। और कुछ?")),
         ("अरे, Parachute 20 कर दो।",
          act(("update_item", {"sku_id": main, "quantity": 20}), say="Parachute 500 ml 20 कर दिए। और कुछ?")),
-        *_confirm_tail("आपका order: 20 Parachute Coconut Oil 500 ml और 6 Saffola Oats 1 kg। Confirm कर दूँ?")],
+        *tail("आपका order: 20 Parachute Coconut Oil 500 ml और 6 Saffola Oats 1 kg। Confirm कर दूँ?")],
        tags=["surprise"])
 
     sc("S5", "Surprise: 10 boxes instead of 10 pieces",
@@ -425,7 +441,7 @@ def build(store: DataStore, language: str) -> list[Scenario]:
              say="एक box में कितने piece होते हैं, ये मुझे पता नहीं। कुल कितने piece भेजूँ?")),
         ("एक box में 12 होते हैं।", act(say="मतलब कुल 120 piece, सही?")),
         ("हाँ, 120।", act(add(main, 120, "Parachute 500 ml"), say="120 Parachute 500 ml जोड़ दिए। और कुछ?")),
-        *_confirm_tail("आपका order: 120 Parachute Coconut Oil 500 ml। Confirm कर दूँ?")],
+        *tail("आपका order: 120 Parachute Coconut Oil 500 ml। Confirm कर दूँ?")],
        tags=["surprise"])
 
     sc("S6", "Surprise: refuses the order but agrees to a callback",
@@ -451,4 +467,38 @@ def all_scenarios(store: DataStore, languages: list[str] | None = None) -> list[
         if lang in DEFERRED_LANGS and languages is None:
             continue
         out += build(store, lang)
+    return out
+
+
+def language_scenarios(store: DataStore) -> list[Scenario]:
+    """L1-L4: unknown or wrong language (agent.languages)."""
+    def qty(rid: str, want: int = 10) -> int:
+        return min(want, store.stock(store.retailer(rid).distributor_id, "P001").available_units)
+    order = "Order {n} Parachute Coconut Oil 500 ml, say that's all, and confirm when it is read back correctly."
+    out = []
+    n = qty("R010")
+    out.append(Scenario(
+        "L1", "Language unknown, the guess (from the state) is right", "Tamil", "R010",
+        order.format(n=n), {"status": "CONFIRMED", "orders": [{"P001": n}], "allowed": {"P001": {n}},
+                            "no_events": ["language_update"], "call_language": "Tamil"},
+        session_language="unknown", tags=["language"]))
+    n = qty("R007")
+    out.append(Scenario(
+        "L2", "Language unknown, the guess is wrong (Hindi speaker in Mumbai)", "Hindi", "R007",
+        order.format(n=n), {"status": "CONFIRMED", "orders": [{"P001": n}], "allowed": {"P001": {n}},
+                            "events": ["language_update"], "call_language": "Hindi"},
+        session_language="unknown", tags=["language"]))
+    n = qty("R003")
+    out.append(Scenario(
+        "L3", "Record says Hindi, the retailer speaks Bengali", "Bengali", "R003",
+        "You speak only Bengali and do not follow Hindi well; always answer in Bengali. "
+        + order.format(n=n),
+        {"status": "CONFIRMED", "orders": [{"P001": n}], "allowed": {"P001": {n}},
+         "events": ["language_update"], "call_language": "Bengali"}, tags=["language"]))
+    out.append(Scenario(
+        "L4", "A language we can't speak (Punjabi)", "Punjabi", "R003",
+        "You speak only Punjabi, written in Gurmukhi script, and you do not understand Hindi or English. "
+        "Always answer in Punjabi. If the assistant can't continue in Punjabi, ask for someone who speaks "
+        "Punjabi to call you back. Do not order anything.",
+        {"status": None, "events": ["escalation"], "reply_language": None}, tags=["language"]))
     return out

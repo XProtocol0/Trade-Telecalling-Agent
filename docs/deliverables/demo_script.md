@@ -66,3 +66,4 @@ panel.
 | A wrong word is heard | Point out that the read-back catches it; correct it ("नहीं, 500 ml") |
 | Sarvam is down or out of credit | Show the recorded test results and transcripts (`evals/results/`), and the voice recordings (`agent.wav`) |
 | Asked about another language | Change the shop (R011 Tamil, R017 Bengali, R009 Marathi) and repeat a scenario |
+| Asked "what if you don't know their language?" | Pick **Language: unknown (test)** and R007 (Mumbai: the guess is Marathi), then answer in Hindi: the agent, its voice and speech-to-text switch on your first line, and the switch is logged. Or keep R003 (recorded Hindi) and answer in another language |

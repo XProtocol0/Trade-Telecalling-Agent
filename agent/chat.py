@@ -58,7 +58,7 @@ def main() -> None:
     ap.add_argument("--model", default=DEFAULT_MODEL, help=f"one of: {', '.join(MODELS)}")
     ap.add_argument("--tools", action="store_true", help="show each tool call and its result")
     ap.add_argument("--save", action="store_true", help="write outcomes to the real outcome store")
-    ap.add_argument("--language", help="override the retailer's preferred language")
+    ap.add_argument("--language", help="override the retailer's preferred language, or \"unknown\" to call as if we had none")
     ap.add_argument("--prompt", default=DEFAULT_PROMPT)
     args = ap.parse_args()
     try:
@@ -80,7 +80,8 @@ def main() -> None:
         sys.exit(f"Not calling: {exc}")
     conv = Conversation(session, args.model, prompt_file=args.prompt)
     r = store.retailer(args.retailer_id)
-    print(f"Calling {r.name}, {r.city} ({session.language}) with {args.model}. "
+    how = "" if session.language_source in ("record", "override") else f", {session.language_source.replace('_', ' ')}"
+    print(f"Calling {r.name}, {r.city} ({session.language}{how}) with {args.model}. "
           "You are the retailer; say hello to start. /order, /quit\n")
     try:
         while not session.ended:

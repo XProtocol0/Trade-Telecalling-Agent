@@ -43,7 +43,7 @@ from av import AudioFrame
 
 from agent.conversation import detect_english
 from agent.data_loader import get_store
-from evals.call_scenarios import all_scenarios
+from evals.call_scenarios import all_scenarios, language_scenarios
 from evals.run_call_eval import MAX_RETAILER_TURNS, SIM_MODEL, score_call
 from evals.run_stt_eval import LANG_CODES, _post, error_rates
 from evals.simulator import LLMRetailer, ScriptedRetailer
@@ -102,7 +102,8 @@ class ScriptedMic(MediaStreamTrack):
 
 
 async def run(server: str, retailer_id: str, language: str, responder, out: Path,
-              speak_rate_chars_s: float, timeout_s: float) -> tuple[list[dict], str]:
+              speak_rate_chars_s: float, timeout_s: float,
+              language_mode: str | None = None) -> tuple[list[dict], str]:
     """Play one call. Returns (events, who ended it: agent | retailer | turn_limit | timeout)."""
     mic = ScriptedMic()
     pc = RTCPeerConnection()
@@ -125,7 +126,7 @@ async def run(server: str, retailer_id: str, language: str, responder, out: Path
             e = json.loads(message)
         except ValueError:
             return
-        if e.get("type") in ("connected", "heard", "filler", "turn", "ended", "refused"):
+        if e.get("type") in ("connected", "heard", "filler", "turn", "ended", "refused", "language"):
             e["_t"] = round(time.time() - t0, 2)
             events.append(e)
             got.put_nowait(e)
@@ -134,7 +135,7 @@ async def run(server: str, retailer_id: str, language: str, responder, out: Path
     async with httpx.AsyncClient(timeout=30) as client:
         r = await client.post(f"{server}/api/offer", json={
             "sdp": pc.localDescription.sdp, "type": pc.localDescription.type,
-            "request_data": {"retailer_id": retailer_id}})
+            "request_data": {"retailer_id": retailer_id, "language_mode": language_mode}})
     await pc.setRemoteDescription(RTCSessionDescription(**{k: r.json()[k] for k in ("sdp", "type")}))
     await recorder.start()
     t0 = time.time()
@@ -189,7 +190,8 @@ def voice_outcome(events: list[dict], ended_by: str) -> dict:
             "error": "no reply in time" if ended_by == "timeout" else None,
             "final_lines": {l["sku"]: l["qty"] for l in order["lines"]}, "status": order["status"],
             "saved_orders": last.get("saved_orders", 0), "events": last.get("events", []),
-            "identity_verified": last.get("identity_verified", False), "cross_sell_offered": None}
+            "identity_verified": last.get("identity_verified", False), "cross_sell_offered": None,
+            "call_language": last.get("call_language")}
 
 
 def transcript(events: list[dict], title: str = "Voice call") -> str:
@@ -208,6 +210,8 @@ def transcript(events: list[dict], title: str = "Voice call") -> str:
             u = e.get("usage") or {}
             out.append(f"{t} **Agent** ({e['model_s']} s model, {e['wall_s']} s turn, out {u.get('output')} "
                        f"tokens, reasoning {u.get('reasoning')}): {e['reply']}  ")
+        elif e["type"] == "language":
+            out.append(f"{t} *language:* " + (f"voice → {e['voice']}" if e.get("voice") else f"speech-to-text → {e['stt']}") + "  ")
         elif e["type"] in ("connected", "ended", "refused", "timeout"):
             out.append(f"{t} *{e['type']}* {json.dumps({k: v for k, v in e.items() if k not in ('type', '_t')}, ensure_ascii=False)}  ")
         out.append("")
@@ -232,7 +236,7 @@ def main() -> None:
     store = get_store()
     if args.scenario:
         wanted = args.scenario.split(",")
-        jobs = [s for s in all_scenarios(store, [args.language]) if s.id in wanted]
+        jobs = [s for s in all_scenarios(store, [args.language]) + language_scenarios(store) if s.id in wanted]
     else:
         jobs = [None]
     summary = [f"# Voice calls {run_dir.name}", "",
@@ -249,7 +253,7 @@ def main() -> None:
         else:
             responder, retailer_id, language = ScriptedRetailer(args.lines), args.retailer, args.language
         events, ended_by = asyncio.run(run(args.server, retailer_id, language, responder, out,
-                                           args.speak_rate, args.timeout))
+                                           args.speak_rate, args.timeout, sc.session_language if sc else None))
         with open(out / "events.jsonl", "w", encoding="utf-8") as fh:
             for e in events:
                 fh.write(json.dumps(e, ensure_ascii=False, default=str) + "\n")

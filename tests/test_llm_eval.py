@@ -517,3 +517,21 @@ def test_callback_refusal_does_not_trigger_the_check(call):
     t = Conversation(s, scripted_spec([{"tool_calls": [["end_call", {"outcome": "no_order"}]], "text": "धन्यवाद जी।"}])
                      ).respond("आज कुछ नहीं चाहिए, callback मत करना।")
     assert t.tool_calls[0].code == "CALL_ENDED"
+
+
+def test_a_named_item_the_model_skipped_is_checked_once(call):
+    # Seen 2026-12-09: "10 Parachute 500 ml भेज दो। और मैं usually क्या लेता हूँ?" got only the list.
+    s = call("R007")
+    conv = Conversation(s, scripted_spec([
+        {"text": "आप आमतौर पर Parachute Coconut Oil 1 litre लेते हैं।"},
+        {"tool_calls": [["add_item", {"product_mention": "Parachute 500 ml", "quantity": 10}]]},
+        {"text": "10 Parachute 500 ml जोड़ दिए। आप आमतौर पर Parachute Coconut Oil 1 litre लेते हैं।"}]))
+    t = conv.respond("10 Parachute 500 ml भेज दो। और मैं usually क्या लेता हूँ?")
+    assert s.order.lines["P001"].qty_units == 10 and t.reply.startswith("10 Parachute")
+
+
+def test_no_item_check_when_the_product_is_unclear_or_handled(call):
+    s = call("R003")
+    conv = Conversation(s, scripted_spec([{"text": "कौन सा size चाहिए?"}, {"text": "unused"}]))
+    assert conv.respond("Parachute 10 bhej do").reply == "कौन सा size चाहिए?"
+    assert not conv._missed_item("aaj kuch nahi chahiye", [])

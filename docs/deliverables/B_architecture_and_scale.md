@@ -27,7 +27,7 @@ calling. Moving to a real phone line is a change of transport, not of agent (sec
             │ audio
             ▼
   Voice pipeline (Pipecat)
-    Silero voice detection → Saaras v4 speech-to-text (code-mix, language hint, brand hints)
+    Silero voice detection → Saaras v4 speech-to-text (code-mix, language check, brand hints)
     → AGENT → Bulbul v3 text-to-speech; filler if slow; interruptions; silent-pickup greeting
             │ retailer's words                         ▲ reply
             ▼                                          │
@@ -66,7 +66,7 @@ catch.
 |---|---|---|---|
 | Voice transport | Pipecat 1.18 with WebRTC; Exotel/Plivo/Twilio supported by the same runner | Open source, Sarvam plugins, no vendor lock-in | — |
 | Voice detection, turn-taking | Silero voice detection; the turn ends after 0.6 s of silence | Simple, language-independent | No cut-offs in tests; tune on real calls |
-| Speech-to-text | Sarvam Saaras v4, code-mix mode, told the retailer's language, 28 brand/product hints | Indian languages and code-mixing; language hint prevents wrong-script output | 0–17% character error on test calls (Hindi, Tamil, Bengali, Marathi); numbers right every time |
+| Speech-to-text | Sarvam Saaras v4, code-mix mode, 28 brand/product hints. Each call starts on auto-detect; once the retailer's language is heard, Saaras is told it | Indian languages and code-mixing. The language hint prevents wrong-script output, but told the wrong language Saaras translates into it, hiding a wrong record, so the language is checked first | 0–17% character error on test calls (Hindi, Tamil, Bengali, Marathi); numbers right every time |
 | Language model | Sarvam 105B "conversations" (no reasoning step); Sarvam 105B as fallback | Indian-language model; the fast variant answers in about 0.5 s | Phase 3: 92–96% of whole-call scenarios pass; 0.5 s median per turn |
 | Text-to-speech | Sarvam Bulbul v3, retailer's language | Covers all 9 languages tested | First audio in about 0.26 s |
 | Conversation logic | Our tool loop + instructions (prompt v3) | Same code in text and voice | — |
@@ -82,6 +82,15 @@ variant is the default.
 **Languages.** Hindi, Marathi, Gujarati, Tamil, Telugu, Kannada, Malayalam, Bengali, Odia and
 English, with mid-call switching. Tested in text in all of them, and by voice in Hindi, Tamil,
 Bengali and Marathi. Assamese is deferred because Bulbul has no Assamese voice.
+
+**When the language is unknown or the record is wrong.** The call opens in the language the shop
+used before, else the workbook's, else the main language of its state (right for 95 of 100 shops),
+else Hindi. If the retailer speaks another language, the agent switches to it within one line:
+conversation, voice, quantity words and speech-to-text. Saaras auto-detect named the language
+correctly on 127 of 139 short test lines, and its confident answers are almost always right. The
+switch is logged so the next call opens correctly and the master data can be fixed. Languages
+we don't take orders in (Punjabi, Urdu, Assamese by voice) get a polite handover to a person.
+Details: [docs/voice.md](../voice.md).
 
 **Data integration.** The workbook is loaded into SQLite with a data-quality report. It handles
 traps found in the data: the PDF's sample retailer is do-not-call, 20 shop names are duplicated,

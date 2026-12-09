@@ -16,13 +16,16 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agent.languages import COURTESY, same_script, script_language
 from agent.llm.base import LLMError, ModelSpec, ToolCall, Usage
 from agent.llm.registry import MODELS, open_session
 from agent.order_state import OrderStatus
+from agent.quantity import heard_quantities
+from agent.sku_resolver import _detect_brands
 from agent.tools import TOOL_SCHEMAS, CallSession
 
 PROMPT_DIR = Path(__file__).parent / "prompts"
-DEFAULT_PROMPT = "system_v3.md"
+DEFAULT_PROMPT = "system_v4.md"
 MAX_TOOL_ROUNDS = 6           # model calls per retailer turn before we stop the loop
 CALL_CONNECTED = "[The call has connected. The retailer has picked up.]"
 # Last resort when a call ends and the model said nothing: never hang up in silence.
@@ -39,6 +42,7 @@ GOODBYE = {
     "Bengali": "বিরক্ত করার জন্য দুঃখিত। ধন্যবাদ।",
     "Odia": "ଅସୁବିଧା ପାଇଁ କ୍ଷମା କରିବେ। ଧନ୍ୟବାଦ।",
     "Assamese": "অসুবিধাৰ বাবে ক্ষমা কৰিব। ধন্যবাদ।",
+    "Punjabi": "ਤਕਲੀਫ਼ ਲਈ ਮਾਫ਼ ਕਰਨਾ। ਧੰਨਵਾਦ।",
 }
 
 _ENGLISH_MARKERS = {"the", "and", "is", "are", "can", "we", "in", "of", "to", "please", "send",
@@ -68,6 +72,7 @@ PLEASE_REPEAT = {
     "Bengali": "দুঃখিত, আরেকবার বলবেন?",
     "Odia": "କ୍ଷମା କରିବେ, ଆଉ ଥରେ କହିବେ କି?",
     "Assamese": "ক্ষমা কৰিব, আকৌ এবাৰ ক'ব নেকি?",
+    "Punjabi": "ਮਾਫ਼ ਕਰਨਾ, ਇੱਕ ਵਾਰ ਫੇਰ ਦੱਸੋਗੇ?",
 }
 
 ENGLISH_GOODBYE = {
@@ -80,11 +85,6 @@ ENGLISH_GOODBYE = {
 def _mostly_latin(text: str) -> bool:
     letters = [ch for ch in text if ch.isalpha()]
     return bool(letters) and sum(ch.isascii() for ch in letters) / len(letters) >= 0.9
-
-
-def _native_script(text: str) -> bool:
-    letters = [ch for ch in text if ch.isalpha()]
-    return bool(letters) and sum(not ch.isascii() for ch in letters) / len(letters) >= 0.3
 
 
 # "English" in Latin and in each language's script, for "can we talk in English?" said inside a
@@ -174,26 +174,105 @@ class Conversation:
         self.chat.add_user(CALL_CONNECTED)
         self.session.heard = []      # switches on the "was this quantity said?" check
         self.speaking = session.language     # the language the retailer is using now
+        self._unsupported_noted: set[str] = set()
         for m in history or []:
             (self.chat.add_assistant if m["role"] == "assistant" else self.chat.add_user)(m["content"])
             self.session.note_speech("agent" if m["role"] == "assistant" else "retailer", m["content"])
         self.turns: list[Turn] = []
 
-    def respond(self, retailer_text: str, detected_language: str | None = None, *, spoken: bool = True) -> Turn:
-        """detected_language: the language the retailer just spoke, from speech-to-text (Saaras
-        returns one per utterance) or detect_english() in text mode. When it is not the call's
-        language, the model is told, so it switches with them."""
-        # The language stays switched until the retailer speaks the call's language again: a short
-        # "Yes, confirm it." is not detected as English, but the call is still in English.
-        if detected_language:
-            self.speaking = detected_language
-        elif _native_script(retailer_text):
-            self.speaking = self.session.language
-        if self.speaking != self.session.language:
-            self.chat.add_user(f"{retailer_text}\n[The retailer is speaking {self.speaking}. "
-                               f"Reply in {self.speaking}.]")
-        else:
-            self.chat.add_user(retailer_text)
+    # Tools that show the model dealt with the products the retailer named.
+    _HANDLED = {"add_item", "update_item", "remove_item", "check_inventory", "get_order_summary",
+                "note_unclear_speech", "log_complaint", "escalate_to_human", "schedule_callback",
+                "set_do_not_call", "end_call"}
+
+    def _missed_item(self, retailer_text: str, traces: list) -> bool:
+        """The retailer named a product with a count, and the model answered without touching the
+        order. Seen 2026-12-09: "10 Parachute 500 ml भेज दो। और मैं usually क्या लेता हूँ?" got the
+        list of usual products, and the 10 Parachute was never added (1 run in 5)."""
+        s = self.session
+        if (not s.identity_verified or s.order.status in (OrderStatus.CONFIRMED, OrderStatus.CANCELLED)
+                or any(t.name in self._HANDLED for t in traces)):
+            return False
+        if not _detect_brands(retailer_text.lower()):
+            return False
+        if not any(kind in ("count", "case") for _, kind in heard_quantities(retailer_text, s.language)):
+            return False
+        # Only when the line points to one product: "Parachute 10" (which size?) is rightly a question.
+        return s.resolver.resolve(retailer_text).resolved
+
+    def _wrong_language(self, reply: str) -> bool:
+        """The reply is not in the language the retailer is speaking: not Latin letters when they
+        speak English, or another Indian script. (Brand names in Latin letters are fine.)"""
+        if self.speaking == "English":
+            return not _mostly_latin(reply)
+        lang, _ = script_language(reply)
+        return lang is not None and not same_script(lang, self.speaking)
+
+    def _track_language(self, text: str, detected: str | None, trust_script: bool = True) -> str | None:
+        """Update the language from what the retailer just said; returns a note for the model when
+        it should change language. detected: 'English' (turn_language), or the language
+        speech-to-text reported (voice calls), or None.
+
+        * English is a temporary switch: it lasts until they speak an Indian language again (a
+          short "Yes, confirm it." is not detected as English, but the call is still in English).
+        * Another Indian language, read from the script (Tamil letters) or reported by Saaras,
+          becomes the call's language: our record was wrong or missing (CallSession.switch_language).
+          Devanagari without a telling word is not enough to switch between Hindi and Marathi.
+        * A language we can't serve (Punjabi, Urdu) is not switched to: the model offers a person."""
+        s = self.session
+        if detected == "English":
+            self.speaking = "English"
+            return None
+        if not detected and not trust_script:
+            # Voice, auto-detect, and Saaras wasn't confident: the letters it wrote may be the
+            # wrong script (Malayalam came out in Devanagari), so they prove nothing.
+            return None
+        script, sure = script_language(text)
+        heard = detected or script
+        if detected and script and not same_script(detected, script):
+            heard, sure = script, sure          # trust the letters over the label
+        elif detected:
+            sure = True
+        if heard is None:                      # Latin letters only: nothing to go on
+            return None
+        if heard == s.language or (not sure and same_script(heard, s.language)):
+            s.language_confirmed = True
+            self.speaking = s.language
+            return None
+        # A different script always means a different language; within one script (Hindi and
+        # Marathi, Bengali and Assamese) only a telling word switches.
+        if heard not in s.languages:
+            first = heard not in self._unsupported_noted
+            self._unsupported_noted.add(heard)
+            if heard in COURTESY:
+                self.speaking = heard
+                return (f"The retailer is speaking {heard}. We cannot take orders in {heard} yet. In {heard}, "
+                        f"briefly ask whether they can continue in {s.language} or English. If not, apologise, "
+                        "call escalate_to_human (reason language_not_supported) and end the call politely.")
+            self.speaking = s.language
+            if not first:
+                return None
+            return (f"The retailer seems to be speaking {heard}, which this service cannot speak yet. Ask, in "
+                    f"simple {s.language} and English, whether they can continue in {s.language} or English. "
+                    f"If not, apologise, escalate_to_human (reason language_not_supported) so a person "
+                    f"calls back, and end the call politely.")
+        before = s.language
+        s.switch_language(heard, "heard")
+        s.language_confirmed = True
+        self.speaking = heard
+        return (f"The retailer is speaking {heard}, not {before}. Reply in {heard} from now on, "
+                f"in {heard} script.")
+
+    def respond(self, retailer_text: str, detected_language: str | None = None, *, spoken: bool = True,
+                trust_script: bool = True) -> Turn:
+        """detected_language: 'English' when the retailer speaks or asks for English
+        (turn_language), or the language speech-to-text confidently reported for this line (voice
+        calls). trust_script=False: the script of the words is not evidence (voice, auto-detect,
+        low confidence). When the language changes, the model is told, so it switches with them."""
+        note = self._track_language(retailer_text, detected_language, trust_script) if spoken else None
+        if note is None and self.speaking != self.session.language:
+            note = f"The retailer is speaking {self.speaking}. Reply in {self.speaking}."
+        self.chat.add_user(f"{retailer_text}\n[{note}]" if note else retailer_text)
         if spoken:        # a nudge such as "the retailer is silent" is not something they said
             self.session.note_speech("retailer", retailer_text)
         traces: list[ToolTrace] = []
@@ -211,12 +290,22 @@ class Conversation:
 
         closing = ""
         error = None
+        checked_items = False
         try:
             for _ in range(self.max_tool_rounds):
                 r = generate()
                 if r.text:
                     reply = r.text if not reply else f"{reply} {r.text}"
                 if not r.tool_calls:
+                    if not checked_items and self._missed_item(retailer_text, traces):
+                        checked_items = True
+                        self.chat.add_user(
+                            "[Check before you answer: the retailer's last line names a product with a "
+                            "quantity, and the order was not changed. If they asked for it, call add_item "
+                            "(or update_item) now, then give your whole reply again, answering their "
+                            "question too. If they did not ask to order it, just give your reply again.]")
+                        reply = ""
+                        continue
                     break
                 results = []
                 for call in r.tool_calls:
@@ -227,7 +316,11 @@ class Conversation:
                         args, dropped = _clean_args(call)
                         out = self.session.execute(call.name, args)
                     traces.append(ToolTrace(call.name, args, out.get("code"), out.get("ok"), dropped))
+                    if out.get("code") == "SUGGEST_FIRST":
+                        reply = ""    # it had started on the read-back ("अब order दोहराता हूँ"); it rewrites
                     results.append((call, json.dumps(out, ensure_ascii=False, default=str)))
+                    if call.name == "set_language" and out.get("ok"):
+                        self.speaking = out["language"]
                     if call.name == "end_call" and out.get("ok"):
                         closing = closing or str(args.get("closing_line") or "")
                 self.chat.add_tool_results(results)
@@ -242,11 +335,13 @@ class Conversation:
                         reply = (r.text or "").strip() or next(
                             (str(c.arguments.get("closing_line")) for c in r.tool_calls
                              if c.arguments.get("closing_line")), "")
-                    reply = reply or GOODBYE.get(self.session.language, GOODBYE["English"])
+                    reply = reply or GOODBYE.get(self.speaking, GOODBYE["English"])
                     if self.speaking == "English" and not _mostly_latin(reply):
                         # Models write the goodbye in the shop's usual language even after the
                         # call switched to English (Phase 3, CS05/S1).
                         reply = ENGLISH_GOODBYE.get(self.session.outcome, ENGLISH_GOODBYE[None])
+                    elif self._wrong_language(reply):
+                        reply = GOODBYE.get(self.speaking, GOODBYE["English"])
                     break
             else:
                 error = f"stopped after {self.max_tool_rounds} model calls without a reply"
@@ -262,18 +357,20 @@ class Conversation:
                 if not reply:
                     reply = PLEASE_REPEAT.get(self.speaking, PLEASE_REPEAT["English"])
                     self.chat.add_assistant(reply)
-            if (reply and not error and not self.session.ended and self.speaking == "English"
-                    and not _mostly_latin(reply)):
+            if reply and not error and not self.session.ended and self._wrong_language(reply):
                 # Seen in Phase 4 (Marathi, by voice): the retailer switched to English and the
-                # model kept answering in Marathi, even with the note. Ask once to say it in English.
-                self.chat.add_user("[Your last reply was not in English. The retailer is speaking English: "
-                                   "say the same thing again, in English only.]")
+                # model kept answering in Marathi, even with the note. And when the language is
+                # unknown, a reply in a script the call isn't using (Phase 7 language tests). The
+                # voice speaks one language at a time, so ask once to say it in the right one.
+                want = self.speaking
+                self.chat.add_user(f"[Your last reply was not in {want}. The retailer is speaking {want}: "
+                                   f"say the same thing again, in {want} only.]")
                 r = generate()
-                if r.text and _mostly_latin(r.text) and not r.tool_calls:
+                if r.text and not self._wrong_language(r.text) and not r.tool_calls:
                     reply = r.text.strip()
                 elif r.tool_calls:      # keep the native history valid: answer the calls, unrun
                     self.chat.add_tool_results([(c, json.dumps({"ok": False, "code": "NOT_RUN",
-                                                                "message": "Just repeat your reply in English."}))
+                                                                "message": f"Just repeat your reply in {want}."}))
                                                 for c in r.tool_calls])
         except LLMError as exc:
             error = str(exc)

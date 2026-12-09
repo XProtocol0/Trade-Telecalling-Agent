@@ -31,10 +31,11 @@ point `MARICO_WORKBOOK` at it. It is git-ignored.
 | `.venv/bin/python -m agent.context R003` | Prints the call brief the agent would use for a retailer (`--json` for everything) |
 | `.venv/bin/python -m agent.voice.server` | Voice call in the browser at http://localhost:7860 (needs `pip install -e '.[voice]'`) |
 | `.venv/bin/python -m evals.voice_smoke --scenario CS04` | Automated voice call: the simulated retailer speaks real audio; scored like Phase 3 |
-| `.venv/bin/python -m agent.chat R003` | Talk to the agent in the terminal: you play the retailer (`--tools` shows tool calls; nothing is saved unless `--save`) |
-| `.venv/bin/python -m evals.run_call_eval` | Whole calls against a simulated retailer: CS01–CS19 and the 6 surprise scenarios (`--oracle` runs offline; `--langs` for other languages) |
+| `.venv/bin/python -m agent.chat R003` | Talk to the agent in the terminal: you play the retailer (`--tools` shows tool calls; nothing is saved unless `--save`; `--language unknown` calls as if we didn't know the shop's language) |
+| `.venv/bin/python -m evals.run_call_eval` | Whole calls against a simulated retailer: CS01–CS19 and the 6 surprise scenarios (`--oracle` runs offline; `--langs` for other languages); `--scenarios L1,L2,L3,L4` for unknown or wrong languages) |
 | `.venv/bin/python -m evals.run_llm_eval` | Checks the Sarvam chat models on 139 cases in 9 languages (needs `SARVAM_API_KEY`; `--oracle` runs offline) |
 | `.venv/bin/python -m evals.run_stt_eval` | Compares speech-to-text on the same sentences (needs `SARVAM_API_KEY`) |
+| `.venv/bin/python -m evals.run_language_id_eval --mismatch 2` | Can Saaras tell which language is spoken, with no hint or a wrong one? (about ₹4) |
 | `.venv/bin/python -m pytest -q` | Runs the tests, including CS01–CS19 and the PDF's surprise scenarios at tool level |
 
 ## What is in `agent/`

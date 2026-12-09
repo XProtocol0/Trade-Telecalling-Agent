@@ -53,6 +53,11 @@ and need legal confirmation.*
 - **Real-call pilot** (one distributor, about 1,000 outlets, Hindi; see D): every call reviewed
   for the first two weeks, then sampling.
 - **Assamese** needs another text-to-speech provider: Sarvam Bulbul has no Assamese voice.
+- **Unknown or wrong languages** are handled in the prototype: it checks the language on the
+  first lines, switches, and logs the language the shop actually speaks. Production should feed
+  those `language_update` records back into the retailer master. Punjabi and Urdu could be added
+  (Sarvam's speech services cover Punjabi) if the outlet base needs them; each needs quantity
+  words and a native-speaker review.
 - **Known issues to close:**
   - The agent sometimes says "added" or "noted" before the tool has confirmed it.
   - The fast model needs a safeguard for switching to English.

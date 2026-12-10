@@ -24,6 +24,13 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE TABLE IF NOT EXISTS call_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, call_id TEXT, retailer_id TEXT,
     created_at TEXT, payload_json TEXT);
+-- The distributor's order system confirming it has picked an order up (Phase 5, Order API).
+CREATE TABLE IF NOT EXISTS order_acks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, order_id TEXT, status TEXT, oms_reference TEXT,
+    note TEXT, at TEXT);
+-- A person marking a follow-up (callback, complaint, escalation...) as handled.
+CREATE TABLE IF NOT EXISTS event_resolutions (
+    event_id INTEGER PRIMARY KEY, resolved_by TEXT, note TEXT, at TEXT);
 
 -- One row per retailer: the workbook's Do_Not_Call flag combined with requests made on
 -- calls. `do_not_call` is 'Yes' if either source says so. A view (not a column update)
@@ -83,7 +90,57 @@ class OutcomeStore:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         return row
 
+    ACK_STATUSES = ("received", "rejected")
+
+    def ack_order(self, order_id: str, status: str = "received", oms_reference: str = "",
+                  note: str = "", at: datetime | None = None) -> dict:
+        """The order system has picked the order up (or rejected it, with a note)."""
+        if status not in self.ACK_STATUSES:
+            raise ValueError(f"status must be one of {self.ACK_STATUSES}")
+        if self.order(order_id) is None:
+            raise KeyError(order_id)
+        row = {"order_id": order_id, "status": status, "oms_reference": oms_reference, "note": note,
+               "at": (at or datetime.now()).isoformat(timespec="seconds")}
+        with self._con() as con:
+            con.execute("INSERT INTO order_acks (order_id, status, oms_reference, note, at) VALUES (?,?,?,?,?)",
+                        tuple(row.values()))
+        return row
+
+    def order_acks(self) -> dict[str, dict]:
+        """Latest acknowledgement per order."""
+        with self._con() as con:
+            con.row_factory = sqlite3.Row
+            rows = con.execute("SELECT * FROM order_acks ORDER BY id").fetchall()
+        return {r["order_id"]: {k: r[k] for k in r.keys() if k != "id"} for r in rows}
+
+    def resolve_event(self, event_id: int, resolved_by: str = "", note: str = "",
+                      at: datetime | None = None) -> dict:
+        if self.event(event_id) is None:
+            raise KeyError(event_id)
+        row = {"event_id": event_id, "resolved_by": resolved_by, "note": note,
+               "at": (at or datetime.now()).isoformat(timespec="seconds")}
+        with self._con() as con:
+            con.execute("INSERT OR REPLACE INTO event_resolutions VALUES (?,?,?,?)", tuple(row.values()))
+        return row
+
+    def resolutions(self) -> dict[int, dict]:
+        with self._con() as con:
+            con.row_factory = sqlite3.Row
+            return {r["event_id"]: dict(r) for r in con.execute("SELECT * FROM event_resolutions")}
+
     # ------------------------------------------------------------------ reads
+    def event(self, event_id: int) -> dict | None:
+        with self._con() as con:
+            con.row_factory = sqlite3.Row
+            r = con.execute("SELECT * FROM call_events WHERE id = ?", (event_id,)).fetchone()
+        return None if r is None else {**{k: r[k] for k in r.keys() if k != "payload_json"},
+                                       **json.loads(r["payload_json"])}
+
+    def order(self, order_id: str) -> dict | None:
+        with self._con() as con:
+            r = con.execute("SELECT record_json FROM orders WHERE order_id = ?", (order_id,)).fetchone()
+        return json.loads(r[0]) if r else None
+
     def events(self, kind: str | None = None, retailer_id: str | None = None) -> list[dict]:
         sql, args = "SELECT * FROM call_events WHERE 1=1", []
         if kind:
@@ -113,9 +170,18 @@ class OutcomeStore:
         return events[-1]["language"] if events else None
 
     def pending_callbacks(self) -> dict[str, datetime]:
-        """Latest requested callback time per retailer."""
+        """Latest requested callback time per retailer, leaving out callbacks a person marked as
+        handled and those followed by a later call to the shop (the callback call itself)."""
+        resolved = self.resolutions()
+        later_calls: dict[str, list[tuple[str, str]]] = {}
+        for c in self.events("call_summary"):
+            later_calls.setdefault(c["retailer_id"], []).append((c["created_at"], c["call_id"]))
         out: dict[str, datetime] = {}
         for e in self.events("callback"):
-            if e.get("callback_at"):
-                out[e["retailer_id"]] = datetime.fromisoformat(e["callback_at"])
+            if not e.get("callback_at") or e["id"] in resolved:
+                continue
+            if any(at >= e["created_at"] and cid != e["call_id"] for at, cid in later_calls.get(e["retailer_id"], [])):
+                out.pop(e["retailer_id"], None)
+                continue
+            out[e["retailer_id"]] = datetime.fromisoformat(e["callback_at"])
         return out

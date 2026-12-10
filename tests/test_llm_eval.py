@@ -535,3 +535,36 @@ def test_no_item_check_when_the_product_is_unclear_or_handled(call):
     conv = Conversation(s, scripted_spec([{"text": "कौन सा size चाहिए?"}, {"text": "unused"}]))
     assert conv.respond("Parachute 10 bhej do").reply == "कौन सा size चाहिए?"
     assert not conv._missed_item("aaj kuch nahi chahiye", [])
+
+
+def test_market_information_is_recorded_before_hanging_up(call, outcomes):
+    # seen 2026-12-09 (CS19, 1 run in 25): thanked for the Dabur scheme, ended without recording it
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"text": "जानकारी के लिए धन्यवाद। कोई बात नहीं, फिर बात करेंगे।"},
+        {"tool_calls": [["end_call", {"outcome": "no_order"}]]},
+        {"tool_calls": [["log_market_insight", {"insight_type": "competitor_promotion", "brand": "Dabur",
+                                                "details": "Dabur coconut oil 10 पे 1 free"}],
+                        ["end_call", {"outcome": "no_order"}]], "text": "धन्यवाद जी।"},
+    ]))
+    conv.respond("आज कुछ नहीं चाहिए। वैसे Dabur वाले coconut oil पर 10 पे 1 free दे रहे हैं।")
+    t = conv.respond("नहीं, callback नहीं चाहिए।")
+    assert [x.code for x in t.tool_calls] == ["MARKET_INFO_NOT_RECORDED", "INSIGHT_LOGGED", "CALL_ENDED"]
+    assert outcomes.events("market_insight") and s.ended
+
+
+def test_market_information_check_is_asked_once(call, outcomes):
+    s = call()
+    conv = Conversation(s, scripted_spec([
+        {"tool_calls": [["end_call", {"outcome": "no_order"}]]},
+        {"tool_calls": [["end_call", {"outcome": "no_order"}]], "text": "धन्यवाद जी।"},
+    ]))
+    t = conv.respond("10 पे 1 free मिलेगा क्या? नहीं तो आज कुछ नहीं।")
+    assert [x.code for x in t.tool_calls] == ["MARKET_INFO_NOT_RECORDED", "CALL_ENDED"]
+    assert not outcomes.events("market_insight")
+
+
+def test_a_dropped_line_is_logged_without_the_end_of_call_checks(call, outcomes):
+    s = call()
+    s.note_speech("retailer", "दोबारा call मत करना। Dabur वाले 10 पे 1 free दे रहे हैं।")
+    assert s.hang_up("no_order", "Call dropped.")["code"] == "CALL_ENDED" and s.ended

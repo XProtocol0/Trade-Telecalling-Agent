@@ -6,6 +6,12 @@ Hard filters (never overridden by score):
   * a scheduled callback replaces the normal window for that retailer
   * nothing worth selling right now (no due SKU in stock and no cross-sell)   -> skip today
 
+With the outcome store (calls we have already made), also skip for now:
+  * a shop that ordered on a call within its usual reorder cycle (× 0.8)     -> ordered_recently
+  * a shop we spoke to in the last RECENT_CALL_DAYS days                   -> called_recently
+  * a shop with an escalation or complaint a person has not closed yet     -> with_a_person
+A promised callback overrides all three.
+
 Priority score in [0, 1] (weights are [ASSUMPTION] and tunable):
   urgency       0.45  how overdue the retailer is (recency vs purchase frequency, and the
                       share of their SKUs that are due)
@@ -24,6 +30,8 @@ from agent.outcomes import OutcomeStore
 from agent.recommender import DUE_THRESHOLD, Recommender
 
 WEIGHTS = {"urgency": 0.45, "value": 0.25, "availability": 0.20, "cross_sell": 0.10}
+RECENT_CALL_DAYS = 2          # [ASSUMPTION] don't ring a shop again within 2 days of speaking to it
+NOT_SPOKEN = {"wrong_person", "not_reachable"}   # these calls may be retried
 
 
 @dataclass
@@ -107,6 +115,7 @@ class Scheduler:
         if self.outcomes is not None:
             dnc_overrides |= self.outcomes.dnc_retailers()
         callbacks = callbacks or {}
+        recent = self._recent_contact(now)
         plans = []
         for rid, r in self.store.retailers.items():
             pref = self.store.preference(rid)
@@ -122,14 +131,42 @@ class Scheduler:
                 plan.eligible_now = now >= cb
                 plan.reasons.insert(0, f"callback requested for {plan.next_slot}")
                 plan.score = round(min(1.0, score + 0.25), 4)   # promised callbacks come first
+            elif rid in recent:
+                plan.skip_reason, why = recent[rid]
+                plan.reasons.insert(0, why)
             elif comps["due_in_stock"] == 0 and comps["cross_sell"] == 0:
                 plan.skip_reason = "nothing_to_sell_now"
             else:
                 plan.eligible_now = in_window(now, pref.calling_window)
                 plan.next_slot = next_window_start(now, pref.calling_window).isoformat(timespec="minutes")
             plans.append(plan)
-        plans.sort(key=lambda p: (p.skip_reason is not None, not p.eligible_now, -p.score, p.retailer_id))
+        # A callback that is due was promised to the retailer: it goes ahead of everyone else.
+        plans.sort(key=lambda p: (p.skip_reason is not None, not p.eligible_now,
+                                  p.retailer_id not in callbacks, -p.score, p.retailer_id))
         return plans
+
+    def _recent_contact(self, now: datetime) -> dict[str, tuple[str, str]]:
+        """{retailer: (skip reason, explanation)} from calls already made (Phase 5). The workbook's
+        purchase history is a snapshot; without this, a shop that ordered yesterday would be first
+        in line again today."""
+        if self.outcomes is None:
+            return {}
+        out: dict[str, tuple[str, str]] = {}
+        for o in self.outcomes.orders():
+            at = datetime.fromisoformat(o["confirmed_at"]) if o.get("confirmed_at") else None
+            cycle = self.store.preference(o["retailer_id"]).purchase_frequency_days
+            if at and timedelta(0) <= now - at < timedelta(days=cycle * DUE_THRESHOLD):
+                out[o["retailer_id"]] = ("ordered_recently", f"ordered on {at:%d %b} (orders every ~{cycle} days)")
+        for c in self.outcomes.events("call_summary"):
+            at = datetime.fromisoformat(c.get("ended_at") or c["created_at"])
+            if (c.get("outcome") not in NOT_SPOKEN and c["retailer_id"] not in out
+                    and timedelta(0) <= now - at < timedelta(days=RECENT_CALL_DAYS)):
+                out[c["retailer_id"]] = ("called_recently", f"spoke to them on {at:%d %b %H:%M}")
+        resolved = self.outcomes.resolutions()
+        for e in self.outcomes.events("escalation") + self.outcomes.events("complaint"):
+            if e["id"] not in resolved:
+                out[e["retailer_id"]] = ("with_a_person", f"{e['kind']} waiting for a person since {e['created_at'][:10]}")
+        return out
 
     def callable_now(self, now: datetime, **kw) -> list[CallPlan]:
         return [p for p in self.plan(now, **kw) if p.eligible_now and not p.skip_reason]

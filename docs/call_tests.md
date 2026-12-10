@@ -103,7 +103,9 @@ went in one at a time across these runs, so the totals mix versions. The final s
 - **English switch:** S1 passed 3/3 on both models. CS05 still failed now and then: a reply in
   the middle of the call (the cross-sell offer) came in Hindi.
 - **Market insight (CS19):** sarvam-105b logged it every time; the conversations model missed
-  it in 5 of 9 calls.
+  it in 5 of 9 calls. Later still missed 1 in 25 (2026-12-09), so the code now refuses to end the call
+  until it is recorded (rule 9.7a). Run `calls-20261209-234110`: CS19, CS16, CS09 and S6, 5
+  repeats each, 20/20; the new check caught the omission in 1 of the 5 CS19 calls.
 
 ### The other 8 languages (`calls-20261208-232759`): 25 scenarios each, sarvam-105b, prompt v2
 

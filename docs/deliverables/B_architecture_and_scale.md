@@ -38,6 +38,10 @@ calling. Moving to a real phone line is a change of transport, not of agent (sec
             ▼
   Outcomes: confirmed order (JSON record for the order system), callbacks, complaints,
   escalations, do-not-call, market insights, call summary → SQLite + files; full call logs
+            │
+            ▼
+  Order API (OMS picks up and acknowledges orders) and operations dashboard (follow-ups a
+  person closes, live calls, the call list, which also skips shops already called or ordered)
 ```
 
 ### The key design choice: the model talks, the tools decide

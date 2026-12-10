@@ -57,6 +57,19 @@ DNC_PHRASES = re.compile(
     r"call\s+ಮಾಡಬೇಡಿ|call\s+ചെയ്യരുത്|call\s+করবেন\s+না|call\s+କରନ୍ତୁ\s+ନାହିଁ", re.I)
 
 
+# Market information worth recording (CS19): a competitor's name, or a scheme such as "10 पे 1
+# free". When a retailer line has one and nothing was recorded, end_call asks once for
+# log_market_insight. Seen 2026-12-09 (CS19, 1 run in 25): the agent thanked the retailer for the
+# Dabur scheme and ended the call without recording it. [ASSUMPTION] Our list of competitors of
+# Marico's products (hair oil, edible oil, hair care, oats); review with the sales team.
+MARKET_INFO = re.compile(
+    r"\b(dabur|vatika|patanjali|emami|navratna|kesh\s*king|bajaj|fortune|dhara|sundrop|"
+    r"clinic\s*plus|indulekha|streax|garnier|l'?or[eé]al|brylcreem|gatsby|quaker|kellogg'?s?|bagrry'?s?)\b|"
+    r"डाबर|वाटिका|पतंजलि|इमामी|नवरत्न|बजाज|फॉर्च्यून|फॉरच्यून|धारा|गार्नियर|क्वेकर|"
+    r"\bbuy\s*\d+\s*get\s*\d+|"
+    r"\d+\s*(पे|pe|par|पर|on|के\s*साथ|ke\s*sath)\s*\d+\s*(free|फ्री|मुफ्त|muft)", re.I)
+
+
 class CallNotAllowed(Exception):
     pass
 
@@ -269,6 +282,8 @@ class CallSession:
         self.heard: list[tuple[str, str]] | None = None
         self._dnc_asked_at: int | None = None   # retailer lines heard when do-not-call was first asked
         self._dnc_check_at: int | None = None   # retailer lines heard when end_call asked to check it
+        self._insight_check_at: int | None = None   # the same, for unrecorded market information
+        self._dropped = False        # the line dropped: end the call without the checks (hang_up)
         self.flags: set[str] = set()   # complaint, escalated, callback, dnc, insight
 
     # ------------------------------------------------------------------ entry point
@@ -472,6 +487,12 @@ class CallSession:
                                  reason=(f"the phrase '{quantity_text}' means {text.value:g} but the number "
                                          f"given was {num.value:g}; ask which exact quantity"))
         return text
+
+    def hang_up(self, outcome: str, summary: str) -> dict:
+        """The line dropped before the agent ended the call: log it without the end-of-call checks
+        (they ask the agent to do something first, and there is no agent any more)."""
+        self._dropped = True
+        return self.execute("end_call", {"outcome": outcome, "summary": summary})
 
     def note_speech(self, speaker: str, text: str) -> None:
         if self.heard is None:
@@ -886,7 +907,7 @@ class CallSession:
             return _r(False, "DO_NOT_CALL_NOT_RECORDED",
                       "The do-not-call is not recorded yet. Ask whether they want these calls to stop "
                       "altogether; after a yes, call set_do_not_call again, then end the call.")
-        if outcome != "do_not_call" and "dnc" not in self.flags and self.heard is not None:
+        if outcome != "do_not_call" and "dnc" not in self.flags and self.heard is not None and not self._dropped:
             # Seen in Phase 3 (CS16): "never call me again", the agent said "you won't get calls"
             # and ended the call as "no order" without recording it. Before ending, the agent
             # must ask once. That question counts as the do-not-call confirmation.
@@ -899,6 +920,18 @@ class CallSession:
                           "Ask them plainly whether they want these calls to stop altogether. If yes, call "
                           "set_do_not_call (it will be recorded), then end the call. If they meant only "
                           "today or no callback, end the call as before.")
+        if (self.heard is not None and not self._dropped and self.identity_verified
+                and "insight" not in self.flags):
+            retailer_lines = [t for who, t in self.heard if who == "retailer"]
+            said = [t for t in retailer_lines[self._insight_check_at or 0:] if MARKET_INFO.search(t)]
+            if said:
+                self._insight_check_at = len(retailer_lines)
+                return _r(False, "MARKET_INFO_NOT_RECORDED",
+                          f"Do not end the call yet. The retailer mentioned market information "
+                          f"(\"{said[-1][:160]}\"). If it is useful (a competitor's scheme or product, a "
+                          "change in demand), call log_market_insight first, then end_call again. If they "
+                          "only asked whether we have an offer, end the call as before. Say nothing new "
+                          "to the retailer.")
         if outcome == "order_placed" and self.order.status != OrderStatus.CONFIRMED:
             return _r(False, "NO_CONFIRMED_ORDER",
                       "No order was confirmed. Read back and confirm it, or end with another outcome.")

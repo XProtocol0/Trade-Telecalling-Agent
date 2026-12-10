@@ -53,6 +53,7 @@
   <button id="call" class="primary">Call</button>
   <button id="hang" class="hang" disabled>Hang up</button>
   <span id="status">Not connected</span>
+  <a href="/dashboard" style="margin-left:auto; color:var(--accent); text-decoration:none">Dashboard →</a>
   <audio id="audio" autoplay></audio>
 </header>
 <main>
@@ -60,7 +61,8 @@
     <h2>Call</h2>
     <div id="transcript"><p class="hint">You are the retailer. Press Call, allow the microphone, and say
       "hello" in the shop's language (or any language, or a mix). The agent will check who you are,
-      then take your order. Nothing is saved unless the server was started with --save.</p></div>
+      then take your order. Finished calls appear on the dashboard; nothing is kept after the server
+      stops unless it was started with --save.</p></div>
   </section>
   <div class="side">
     <section>
@@ -85,12 +87,13 @@ let pc = null, channel = null, stream = null;
 async function loadRetailers() {
   const list = await (await fetch("/api/retailers")).json();
   const sel = $("retailer");
+  const wanted = new URLSearchParams(location.search).get("retailer") || "R003";   // from the dashboard's "Call →"
   for (const r of list) {
     const o = document.createElement("option");
     o.value = r.id;
     o.textContent = `${r.id} · ${r.shop}, ${r.city} · ${r.language}` + (r.dialable ? "" : " · do not call");
     o.disabled = !r.dialable;
-    if (r.id === "R003") o.selected = true;
+    if (r.id === wanted && r.dialable) o.selected = true;
     sel.appendChild(o);
   }
 }

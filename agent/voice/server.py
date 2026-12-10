@@ -9,8 +9,9 @@ Audio path: browser mic -> WebRTC -> Silero voice detection -> Saaras v4 speech-
 Conversation and tools as the text agent) -> Bulbul v3 text-to-speech -> WebRTC -> speaker.
 The page shows the transcript, every tool call, the order and the timings live.
 
-By default nothing is kept (throwaway database), so trying "don't call me again" does not block
-the shop. --save writes to the real outcome store.
+By default nothing is kept: calls write to a throwaway store that lasts as long as the server, so
+they show on the dashboard (/dashboard) but trying "don't call me again" does not block the shop
+for good. --save writes to the real outcome store. --demo-data starts with a sample day of calls.
 
 [ASSUMPTION] Localhost only: no TURN server, no authentication. Real telephony (Exotel, Plivo)
 would swap the transport, not the agent (Phase 6).
@@ -60,6 +61,7 @@ from agent.scheduler import is_dialable
 from agent.tools import CallNotAllowed, CallSession
 from agent.languages import VOICE_SUPPORTED
 from agent.voice.brain import LANGUAGE_CODES, AgentBrain, LanguageTap
+from api.server import mount
 
 WEB_DIR = Path(__file__).resolve().parents[2] / "web"
 DEFAULT_MODEL = "sarvam-105b-conv"   # Phase 3: about 4x faster per turn; the tools catch its riskiest mistakes
@@ -83,19 +85,26 @@ class Options:
     speaker = SPEAKER
     save = False
     end_silence_s = END_OF_TURN_SILENCE_S
+    # Where calls write their outcomes: the real store with --save, else one throwaway store for
+    # as long as the server runs (so the dashboard shows this session's calls, and nothing is kept).
+    outcomes: OutcomeStore | None = None
+    source = "session"
+    live: dict = {}            # calls in progress, for the dashboard (/api/live)
 
 
 async def run_call(connection, retailer_id: str, opts: Options, language_mode: str | None = None) -> None:
     """language_mode: None to use what we know of the shop's language; "unknown" to call as if
     the workbook had none (agent.languages: guess from the state, speech-to-text auto-detects)."""
     store = get_store()
-    tmp = None if opts.save else tempfile.TemporaryDirectory()
-    outcomes = OutcomeStore() if opts.save else OutcomeStore(Path(tmp.name) / "call.db", Path(tmp.name) / "out")
+    outcomes = opts.outcomes
     try:
         session = CallSession(store, retailer_id, outcomes, clock=datetime.now,
                               language="unknown" if language_mode == "unknown" else None)
     except CallNotAllowed as exc:
-        connection.send_app_message({"type": "refused", "reason": str(exc)})
+        reason = str(exc)
+        if opts.source != "real" and retailer_id in outcomes.dnc_retailers():
+            reason += " (asked on a call in this session; restart the server to reset)"
+        connection.send_app_message({"type": "refused", "reason": reason})
         return
     session.restrict_languages(VOICE_SUPPORTED)
     language = session.language
@@ -125,11 +134,19 @@ async def run_call(connection, retailer_id: str, opts: Options, language_mode: s
     log_path = config.OUTPUT_DIR / "call_logs" / f"{datetime.now():%Y%m%d-%H%M%S}_{retailer_id}_{opts.model}.jsonl"
     log_path.parent.mkdir(parents=True, exist_ok=True)
 
+    r = store.retailer(retailer_id)
+    live = {"call_id": session.call_id, "retailer_id": retailer_id, "shop": r.name, "language": language,
+            "started_at": datetime.now().isoformat(timespec="seconds"), "last_said": "", "order": []}
+
     def on_event(event: dict) -> None:
         with open(log_path, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"at": datetime.now().isoformat(timespec="seconds"), **event},
                                 ensure_ascii=False, default=str) + "\n")
         connection.send_app_message(event)
+        if event.get("type") == "turn":
+            live["last_said"] = event.get("reply") or ""
+            live["order"] = (event.get("order") or {}).get("lines", [])
+            live["language"] = event.get("call_language") or live["language"]
 
     tap = LanguageTap()
     brain = AgentBrain(conv, on_event=on_event, tap=tap, stt_language=stt_language,
@@ -141,7 +158,7 @@ async def run_call(connection, retailer_id: str, opts: Options, language_mode: s
 
     @transport.event_handler("on_client_connected")
     async def _connected(transport, client):
-        r = store.retailer(retailer_id)
+        opts.live[session.call_id] = live
         connection.send_app_message({"type": "connected", "retailer": retailer_id, "shop": r.name,
                                      "city": r.city, "language": language, "model": opts.model,
                                      "language_source": session.language_source,
@@ -154,15 +171,23 @@ async def run_call(connection, retailer_id: str, opts: Options, language_mode: s
     try:
         await PipelineRunner(handle_sigint=False).run(task)
     finally:
+        opts.live.pop(session.call_id, None)
+        if not session.ended:
+            # The retailer hung up (or the page closed) before the agent ended the call: still log
+            # the call, so it shows on the dashboard. Any unconfirmed order is discarded.
+            session.hang_up("not_reachable" if not session.identity_verified else "no_order",
+                            "Call dropped before the agent ended it.")
         logger.info(f"call with {retailer_id} finished: outcome {session.outcome}, order "
                     f"{session.order.status.value} {dict((s, l.qty_units) for s, l in session.order.lines.items())}")
-        if tmp:
-            tmp.cleanup()
 
 
 def create_app(opts: Options) -> FastAPI:
     app = FastAPI(title="Marico telecalling agent: voice demo")
     handler = SmallWebRTCRequestHandler()
+    if opts.outcomes is None:
+        opts.outcomes = OutcomeStore() if opts.save else _session_store()
+        opts.source = "real" if opts.save else "session"
+    mount(app, lambda: opts.outcomes, live=opts.live, source=opts.source, voice=True)
 
     @app.get("/")
     async def page():
@@ -171,7 +196,7 @@ def create_app(opts: Options) -> FastAPI:
     @app.get("/api/retailers")
     async def retailers():
         store = get_store()
-        dnc = OutcomeStore().dnc_retailers() if opts.save else set()
+        dnc = opts.outcomes.dnc_retailers()
         out = []
         for rid, r in store.retailers.items():
             ok, why = is_dialable(store, rid, dnc)
@@ -200,6 +225,11 @@ def create_app(opts: Options) -> FastAPI:
     return app
 
 
+def _session_store() -> OutcomeStore:
+    tmp = Path(tempfile.mkdtemp(prefix="marico-session-"))
+    return OutcomeStore(tmp / "session.db", tmp / "outputs")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default=DEFAULT_MODEL, help=f"one of: {', '.join(MODELS)}")
@@ -207,6 +237,8 @@ def main() -> None:
     ap.add_argument("--end-silence", type=float, default=END_OF_TURN_SILENCE_S,
                     help="seconds of silence that end the retailer's turn (default: %(default)s)")
     ap.add_argument("--save", action="store_true", help="write outcomes to the real outcome store")
+    ap.add_argument("--demo-data", action="store_true",
+                    help="start the session with a sample day of calls on the dashboard (not with --save)")
     ap.add_argument("--host", default="localhost")
     ap.add_argument("--port", type=int, default=7860)
     args = ap.parse_args()
@@ -219,8 +251,15 @@ def main() -> None:
         raise SystemExit("SARVAM_API_KEY is not set; add it to .env")
     opts = Options()
     opts.model, opts.speaker, opts.save, opts.end_silence_s = args.model, args.speaker, args.save, args.end_silence
+    if args.demo_data:
+        if args.save:
+            raise SystemExit("--demo-data writes sample calls; it cannot be used with --save")
+        from api.demo_data import make_demo_day
+        opts.outcomes, opts.source = _session_store(), "demo"
+        make_demo_day(opts.outcomes)
     import uvicorn
     print(f"Open http://{args.host}:{args.port} and press Call (model {opts.model}, voice {opts.speaker}).")
+    print(f"Dashboard: http://{args.host}:{args.port}/dashboard")
     uvicorn.run(create_app(opts), host=args.host, port=args.port)
 
 

@@ -149,9 +149,11 @@ class AgentBrain(FrameProcessor):
 
     def state(self) -> dict:
         """What has been logged so far, so the page and the voice tests see the call's outcome."""
-        events = self.session.outcomes.events()
+        # This call only: the voice server keeps one outcome store for all calls in a session.
+        cid = self.session.call_id
+        events = [e for e in self.session.outcomes.events() if e["call_id"] == cid]
         return {"identity_verified": self.session.identity_verified, "call_language": self.session.language,
-                "saved_orders": len(self.session.outcomes.orders()),
+                "saved_orders": sum(1 for o in self.session.outcomes.orders() if o["call_id"] == cid),
                 "events": [{"kind": e["kind"], "callback_at": e.get("callback_at")}
                            for e in events if e["kind"] != "call_summary"]}
 

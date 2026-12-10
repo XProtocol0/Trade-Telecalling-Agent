@@ -12,7 +12,7 @@ and need legal confirmation.*
 | Voice agent in the browser, 9 languages + English switching | Real phone line (8 kHz audio, network noise) |
 | 25 business scenarios (19 from the workbook + 6 surprise), automated, text and voice | Real retailers, real accents, real background noise |
 | Deterministic guards: stock, quantities, said-quantity check, read-back and explicit yes, confirm-first do-not-call | Live distributor stock and Marico OMS integration |
-| Structured order record and outcome logs | Operations dashboard and sales escalation queues |
+| Structured order record, an order API with acknowledgement, and an operations dashboard (follow-ups, orders, call list) | Logins, per-distributor API keys, follow-ups assigned to named representatives |
 | Response time 1.2–1.4 s on voice | Native-speaker sign-off on non-Hindi wording |
 
 ## Workstreams
@@ -72,7 +72,7 @@ and need legal confirmation.*
   parallel requests. Alternatively, self-host the open models.
 - **Fallbacks:** the code already has adapters for Gemini, OpenAI and Claude. Add automatic
   failover, timeouts, and a graceful "a person will call you back" when anything fails.
-- **Operations dashboard:**
+- **Operations dashboard** (a first version is in the prototype: docs/order_api.md). Production needs:
   - the day's call plan and progress;
   - confirmed orders;
   - queues of callbacks, complaints, escalations and do-not-call requests, assigned to sales

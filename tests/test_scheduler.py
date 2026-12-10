@@ -78,3 +78,33 @@ def test_next_window_start():
     w = ("15:00", "17:00")
     assert next_window_start(datetime(2026, 11, 20, 10, 0), w) == datetime(2026, 11, 20, 15, 0)
     assert next_window_start(datetime(2026, 11, 20, 18, 0), w) == datetime(2026, 11, 21, 15, 0)
+
+
+def test_calls_already_made_hold_a_shop_back(store, outcomes, call):
+    """Phase 5: a shop that just ordered, was just spoken to, or is with a person is not rung again."""
+    from datetime import timedelta
+
+    from agent.tools import CallSession
+    now = datetime(2026, 11, 20, 15, 30)
+    s = call("R003")                                    # orders at NOW (15:30)
+    s.execute("add_item", {"product_mention": "Parachute 500 ml", "quantity": 10})
+    v = s.execute("read_back_order")["summary_version"]
+    s.execute("confirm_order", {"summary_version": v, "retailer_said": "haan"})
+    s.execute("end_call", {"outcome": "order_placed"})
+    t = CallSession(store, "R004", outcomes, clock=lambda: now)
+    t.execute("verify_identity", {"is_correct_retailer": True})
+    t.execute("end_call", {"outcome": "no_order"})
+    u = CallSession(store, "R005", outcomes, clock=lambda: now)
+    u.execute("verify_identity", {"is_correct_retailer": True})
+    u.execute("escalate_to_human", {"reason": "discount_request", "details": "5% off"})
+    u.execute("end_call", {"outcome": "escalated"})
+    sched = Scheduler(store, outcomes=outcomes)
+    plans = {p.retailer_id: p for p in sched.plan(now + timedelta(days=1))}
+    assert plans["R003"].skip_reason == "ordered_recently"
+    assert plans["R004"].skip_reason == "called_recently"
+    assert plans["R005"].skip_reason == "with_a_person"
+    later = {p.retailer_id: p for p in sched.plan(now + timedelta(days=3))}
+    assert later["R004"].skip_reason != "called_recently"
+    esc = outcomes.events("escalation", "R005")[0]
+    outcomes.resolve_event(esc["id"])
+    assert {p.retailer_id: p for p in sched.plan(now + timedelta(days=1))}["R005"].skip_reason != "with_a_person"

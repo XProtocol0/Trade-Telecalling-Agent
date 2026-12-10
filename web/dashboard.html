@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marico telecalling agent: operations</title>
+<style>
+  :root { --bg:#f6f7f9; --card:#fff; --ink:#1c2430; --muted:#5d6b7a; --line:#e3e7ec;
+          --accent:#0b6bcb; --ok:#1a7f37; --warn:#9a6700; --bad:#c62828; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#111418; --card:#1a1f25; --ink:#e6e9ed; --muted:#9aa6b2; --line:#2a313a;
+            --accent:#5aa2ff; --ok:#4cc06a; --warn:#e0b341; --bad:#ff6b6b; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", "Noto Sans", sans-serif;
+         background:var(--bg); color:var(--ink); }
+  header { padding:14px 20px; border-bottom:1px solid var(--line); background:var(--card);
+           display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 8px 0 0; }
+  header a { color:var(--accent); text-decoration:none; }
+  #source { color:var(--muted); }
+  #source.demo { color:var(--warn); }
+  main { padding:16px 20px; display:grid; gap:16px; grid-template-columns:1fr 1fr; }
+  @media (max-width:1000px) { main { grid-template-columns:1fr; } }
+  .wide { grid-column:1 / -1; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px 16px; min-width:0; }
+  h2 { font-size:13px; text-transform:uppercase; letter-spacing:.04em; color:var(--muted); margin:0 0 10px; }
+  h2 .count { font-weight:normal; text-transform:none; letter-spacing:0; }
+  .tiles { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:10px; }
+  .tile { border:1px solid var(--line); border-radius:8px; padding:9px 11px; }
+  .tile .v { font-size:22px; font-weight:600; font-variant-numeric:tabular-nums; }
+  .tile .k { color:var(--muted); font-size:12.5px; }
+  .scroll { max-height:420px; overflow:auto; }
+  table { width:100%; border-collapse:collapse; }
+  td, th { text-align:left; padding:6px 5px; border-bottom:1px solid var(--line); vertical-align:top; }
+  th { font-weight:600; color:var(--muted); font-size:12.5px; position:sticky; top:0; background:var(--card); }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:12px; border:1px solid var(--line); white-space:nowrap; }
+  .ok { color:var(--ok); border-color:currentColor; } .warn { color:var(--warn); border-color:currentColor; }
+  .bad { color:var(--bad); border-color:currentColor; } .muted { color:var(--muted); }
+  .small { font-size:12.5px; color:var(--muted); }
+  button { font:inherit; font-size:12.5px; padding:3px 10px; border-radius:7px; border:1px solid var(--line);
+           background:var(--card); color:var(--ink); cursor:pointer; }
+  button:hover { border-color:var(--accent); }
+  a.call { color:var(--accent); text-decoration:none; white-space:nowrap; }
+  tr.lines td { background:color-mix(in srgb, var(--accent) 5%, transparent); font-size:13px; }
+  tr.clickable { cursor:pointer; }
+  .empty { color:var(--muted); padding:8px 0; }
+  .filters { display:flex; gap:8px; margin:-4px 0 8px; }
+  .filters button.on { border-color:var(--accent); color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Marico ordering agent · operations</h1>
+  <span id="source"></span>
+  <span style="flex:1"></span>
+  <a id="callLink" href="/" hidden>Call page →</a>
+  <a href="/docs">API</a>
+  <span class="small" id="updated"></span>
+</header>
+<main>
+  <section class="wide">
+    <h2>Summary</h2>
+    <div class="tiles" id="tiles"></div>
+  </section>
+
+  <section class="wide" id="liveBox" hidden>
+    <h2>Calls in progress</h2>
+    <table><thead><tr><th>Shop</th><th>Started</th><th>Language</th><th>Last said</th><th>Order so far</th></tr></thead>
+      <tbody id="live"></tbody></table>
+  </section>
+
+  <section>
+    <h2>Needs a person <span class="count" id="openCount"></span></h2>
+    <div class="scroll"><table><thead><tr><th>What</th><th>Shop</th><th>Details</th><th></th></tr></thead>
+      <tbody id="open"></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>Orders <span class="count" id="orderCount"></span></h2>
+    <div class="scroll"><table><thead><tr><th>Shop</th><th>Confirmed</th><th class="num">Lines</th>
+      <th class="num">Value</th><th>Order system</th></tr></thead><tbody id="orders"></tbody></table></div>
+    <p class="small">Click an order to see its lines. "Mark received" stands in for the distributor's
+      order system, which would call POST /api/orders/{id}/ack.</p>
+  </section>
+
+  <section>
+    <h2>Recent calls</h2>
+    <div class="scroll"><table><thead><tr><th>Time</th><th>Shop</th><th>Outcome</th><th class="num">Value</th>
+      <th class="num">Length</th></tr></thead><tbody id="calls"></tbody></table></div>
+  </section>
+
+  <section>
+    <h2>For information</h2>
+    <div class="scroll"><table><thead><tr><th>What</th><th>Shop</th><th>Details</th></tr></thead>
+      <tbody id="info"></tbody></table></div>
+  </section>
+
+  <section class="wide">
+    <h2>Who to call <span class="count" id="queueCount"></span></h2>
+    <div class="filters">
+      <button data-f="now" class="on">Callable now</button><button data-f="all">Everyone</button>
+      <button data-f="skipped">Not calling</button>
+    </div>
+    <div class="scroll"><table><thead><tr><th class="num">#</th><th>Shop</th><th>Language</th><th class="num">Priority</th>
+      <th>When</th><th>Why</th><th></th></tr></thead><tbody id="queue"></tbody></table></div>
+    <p class="small">Ranked by urgency 45%, order value 25%, stock 20%, cross-sell 10% (agent/scheduler.py).
+      Promised callbacks come first; do-not-call shops are never dialled.</p>
+  </section>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const inr = (v) => "₹" + Math.round(v || 0).toLocaleString("en-IN");
+const time = (iso) => iso ? new Date(iso).toLocaleString("en-IN", {day:"numeric", month:"short", hour:"2-digit", minute:"2-digit"}) : "";
+const mins = (s) => s == null ? "" : `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}`;
+const get = async (path) => (await fetch(path)).json();
+const post = (path, body) => fetch(path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)});
+let info = {}, queueFilter = "now", openOrder = null;
+
+const OUTCOME = { order_placed:["Order", "ok"], no_order:["No order", "muted"], callback_scheduled:["Callback", "warn"],
+  escalated:["To a person", "bad"], do_not_call:["Do not call", "bad"], wrong_person:["Wrong number", "muted"],
+  not_reachable:["Not reached", "muted"] };
+const pill = (outcome) => { const [t, c] = OUTCOME[outcome] || [outcome, "muted"]; return `<span class="pill ${c}">${esc(t)}</span>`; };
+
+function detail(e) {
+  switch (e.kind) {
+    case "callback": return `Call back ${esc(time(e.callback_at))}${e.when_text ? ` (“${esc(e.when_text)}”)` : ""}${e.reason ? ". " + esc(e.reason) : ""}`;
+    case "complaint": return `${esc(e.issue_type?.replace(/_/g, " "))}: ${esc(e.description)}`;
+    case "escalation": return `${esc(e.reason?.replace(/_/g, " "))}: ${esc(e.details)}${e.urgency === "high" ? ' <span class="pill bad">urgent</span>' : ""}`;
+    case "market_insight": return `${esc(e.brand || "")} ${esc(e.insight_type?.replace(/_/g, " "))}: ${esc(e.details)}`;
+    case "do_not_call": return esc(e.reason || "Asked not to be called again");
+    case "language_update": return `Speaks ${esc(e.language)} (record: ${esc(e.recorded || "none")})`;
+    case "wrong_person": return esc(e.notes || "Not the shop we called");
+    case "unclear_speech": return `Could not understand the ${esc(e.what)} (${esc(e.count)}×)`;
+    default: return "";
+  }
+}
+const KIND = { callback:"Callback", complaint:"Complaint", escalation:"Escalation", market_insight:"Market insight",
+  do_not_call:"Do not call", language_update:"Language", wrong_person:"Wrong number", unclear_speech:"Unclear line" };
+
+function tiles(k) {
+  const t = [
+    [k.calls, "calls"], [k.reached_right_person, "reached the right person"],
+    [k.orders, "orders"], [inr(k.order_value_inr), "order value"], [inr(k.average_order_value_inr), "average order"],
+    [k.conversion == null ? "–" : Math.round(k.conversion * 100) + "%", "of reached shops ordered"],
+    [inr(k.suggested_value_inr), `from the agent's suggestions (${k.suggested_lines} lines)`],
+    [`${k.cross_sell.accepted}/${k.cross_sell.offered}`, "extra product accepted / offered"],
+    [mins(k.average_call_s), "average call (min:s)"],
+    [k.orders_awaiting_pickup, "orders not yet picked up"],
+    [Object.values(k.open).reduce((a, b) => a + b, 0), "follow-ups open"],
+  ];
+  $("tiles").innerHTML = t.map(([v, l]) => `<div class="tile"><div class="v">${esc(v)}</div><div class="k">${esc(l)}</div></div>`).join("");
+}
+
+function orders(list) {
+  $("orderCount").textContent = list.length ? `(${list.length})` : "";
+  if (!list.length) { $("orders").innerHTML = `<tr><td colspan="5" class="empty">No confirmed orders yet.</td></tr>`; return; }
+  $("orders").innerHTML = list.map(o => `
+    <tr class="clickable" data-id="${esc(o.order_id)}"><td>${esc(o.retailer_name)}<div class="small">${esc(o.order_id)}</div></td>
+      <td>${esc(time(o.confirmed_at))}</td><td class="num">${o.lines}</td><td class="num">${inr(o.order_value_inr)}</td>
+      <td>${o.ack ? `<span class="pill ${o.ack.status === "received" ? "ok" : "bad"}">${esc(o.ack.status)}</span>
+                     <div class="small">${esc(o.ack.oms_reference)}</div>`
+                  : `<button data-ack="${esc(o.order_id)}">Mark received</button>`}</td></tr>
+    ${openOrder === o.order_id ? `<tr class="lines"><td colspan="5" id="lines-${esc(o.order_id)}">Loading…</td></tr>` : ""}`).join("");
+  if (openOrder) showLines(openOrder);
+}
+
+async function showLines(id) {
+  const cell = document.getElementById("lines-" + id);
+  if (!cell) return;
+  const o = await get("/api/orders/" + encodeURIComponent(id));
+  const SRC = { requested:"asked for", recommended:"suggested", cross_sell:"extra product", trade_up:"trade-up", alternative:"alternative" };
+  cell.innerHTML = `<table>${o.lines.map(l => `<tr><td>${esc(l.product)} ${esc(l.pack_size)}</td><td class="num">${l.qty_units}</td>
+    <td class="num">${inr(l.line_value_inr)}</td><td class="small">${esc(SRC[l.source] || l.source)}</td></tr>`).join("")}</table>
+    <div class="small">Language ${esc(o.language)} · call ${esc(o.call_id)} · stock as of ${esc(o.stock_snapshot_date)}</div>`;
+}
+
+function calls(list) {
+  if (!list.length) { $("calls").innerHTML = `<tr><td colspan="5" class="empty">No calls yet.</td></tr>`; return; }
+  $("calls").innerHTML = list.map(c => `<tr title="${esc(c.summary)}"><td>${esc(time(c.started_at))}</td>
+    <td>${esc(c.retailer_name)}<div class="small">${esc(c.language)}</div></td><td>${pill(c.outcome)}</td>
+    <td class="num">${c.order_value_inr ? inr(c.order_value_inr) : ""}</td><td class="num">${mins(c.duration_s)}</td></tr>`).join("");
+}
+
+function events(list) {
+  const open = list.filter(e => e.status === "open");
+  $("openCount").textContent = open.length ? `(${open.length})` : "";
+  $("open").innerHTML = open.length ? open.map(e => `<tr><td>${KIND[e.kind] || esc(e.kind)}<div class="small">${esc(time(e.created_at))}</div></td>
+      <td>${esc(e.retailer_name)}</td><td>${detail(e)}</td><td><button data-resolve="${e.id}">Done</button></td></tr>`).join("")
+    : `<tr><td colspan="4" class="empty">Nothing waiting.</td></tr>`;
+  const rest = list.filter(e => e.status !== "open");
+  $("info").innerHTML = rest.length ? rest.map(e => `<tr><td>${KIND[e.kind] || esc(e.kind)}
+      ${e.status === "resolved" ? '<span class="pill ok">handled</span>' : e.status === "done" ? '<span class="pill ok">called back</span>' : ""}
+      <div class="small">${esc(time(e.created_at))}</div></td><td>${esc(e.retailer_name)}</td>
+      <td>${detail(e)}${e.resolution ? `<div class="small">${esc(e.resolution.resolved_by)}: ${esc(e.resolution.note)}</div>` : ""}</td></tr>`).join("")
+    : `<tr><td colspan="3" class="empty">Nothing yet.</td></tr>`;
+}
+
+function queue(q) {
+  const rows = q.plans.filter(p => queueFilter === "all" ? true : queueFilter === "skipped" ? p.skip_reason : (p.eligible_now && !p.skip_reason));
+  $("queueCount").textContent = `(${q.callable_now} callable now, at ${time(q.at)})`;
+  const SKIP = { do_not_call:"Do not call", nothing_to_sell_now:"Nothing due or in stock", ordered_recently:"Ordered recently",
+                 called_recently:"Spoke recently", with_a_person:"With a person" };
+  $("queue").innerHTML = rows.length ? rows.map(p => `<tr><td class="num">${p.rank}</td>
+      <td>${esc(p.retailer_name)}<div class="small">${esc(p.retailer_id)} · ${esc(p.city)}</div></td><td>${esc(p.language)}</td>
+      <td class="num">${p.skip_reason ? "" : Math.round(p.score * 100)}</td>
+      <td>${p.skip_reason ? `<span class="pill muted">${esc(SKIP[p.skip_reason] || p.skip_reason)}</span>`
+            : p.eligible_now ? `<span class="pill ok">now</span>` : esc(time(p.next_slot))}
+          <div class="small">window ${esc(p.window.join("–"))}</div></td>
+      <td class="small">${p.reasons.map(esc).join("<br>")}</td>
+      <td>${info.voice && !p.skip_reason ? `<a class="call" href="/?retailer=${encodeURIComponent(p.retailer_id)}">Call →</a>` : ""}</td></tr>`).join("")
+    : `<tr><td colspan="7" class="empty">No one in this list right now.</td></tr>`;
+}
+
+function live(list) {
+  $("liveBox").hidden = !list.length;
+  $("live").innerHTML = list.map(c => `<tr><td>${esc(c.shop)}</td><td>${esc(time(c.started_at))}</td><td>${esc(c.language)}</td>
+    <td>${esc(c.last_said || "")}</td><td>${(c.order || []).map(l => `${l.qty} × ${esc(l.product)}`).join("<br>")}</td></tr>`).join("");
+}
+
+async function refresh() {
+  try {
+    const [k, o, c, e, q, l] = await Promise.all([get("/api/kpis"), get("/api/orders"), get("/api/calls?limit=50"),
+      get("/api/events"), get("/api/queue"), get("/api/live")]);
+    tiles(k); orders(o); calls(c); events(e); queue(q); live(l);
+    $("updated").textContent = "updated " + new Date().toLocaleTimeString("en-IN");
+  } catch (err) { $("updated").textContent = "could not reach the server"; }
+}
+
+document.addEventListener("click", async (ev) => {
+  const t = ev.target;
+  if (t.dataset.ack) {
+    ev.stopPropagation();
+    const ref = prompt("Order number in the distributor's system (optional):", "") ;
+    if (ref === null) return;
+    await post(`/api/orders/${encodeURIComponent(t.dataset.ack)}/ack`, {status:"received", oms_reference:ref});
+    return refresh();
+  }
+  if (t.dataset.resolve) {
+    const note = prompt("What was done? (optional)", "");
+    if (note === null) return;
+    await post(`/api/events/${t.dataset.resolve}/resolve`, {resolved_by:"Operations", note});
+    return refresh();
+  }
+  if (t.dataset.f) {
+    queueFilter = t.dataset.f;
+    document.querySelectorAll(".filters button").forEach(b => b.classList.toggle("on", b === t));
+    return queue(await get("/api/queue"));
+  }
+  const row = t.closest("tr.clickable");
+  if (row) { openOrder = openOrder === row.dataset.id ? null : row.dataset.id; orders(await get("/api/orders")); }
+});
+
+(async () => {
+  info = await get("/api/info");
+  $("source").textContent = info.source_label;
+  $("source").className = info.source === "real" ? "" : "demo";
+  $("callLink").hidden = !info.voice;
+  await refresh();
+  setInterval(refresh, 5000);
+})();
+</script>
+</body>
+</html>

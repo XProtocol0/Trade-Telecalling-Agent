@@ -7,8 +7,9 @@ Every rule the agent follows is listed in [docs/rules_and_guardrails.md](docs/ru
 **Status:** Phases 0–2 are done: setup, the data and deterministic core, and the check of
 Sarvam, the chosen vendor ([docs/model_comparison.md](docs/model_comparison.md)). Phase 3, the
 text-mode agent with whole-call tests, is done ([docs/call_tests.md](docs/call_tests.md)). Phase 4,
-voice, is done ([docs/voice.md](docs/voice.md)). The written deliverables B–E and the demo script
-are in [docs/deliverables/](docs/deliverables/README.md).
+voice, is done ([docs/voice.md](docs/voice.md)). Phase 5, the order API and operations
+dashboard, is done ([docs/order_api.md](docs/order_api.md)). The written deliverables B–E and the
+demo script are in [docs/deliverables/](docs/deliverables/README.md).
 
 ## Setup
 
@@ -16,7 +17,7 @@ Requires Python 3.11 or newer. Docker is not used.
 
 ```bash
 python3 -m venv .venv
-.venv/bin/pip install -e '.[dev,llm]'      # add ,voice for the voice call (Phase 4)
+.venv/bin/pip install -e '.[dev,llm]'      # add ,voice for the voice call (Phase 4); ,api for the dashboard alone
 cp .env.example .env      # API keys are only needed from Phase 2 onwards
 ```
 
@@ -29,7 +30,8 @@ point `MARICO_WORKBOOK` at it. It is git-ignored.
 |---|---|
 | `.venv/bin/python -m agent.data_loader --report docs/data_quality_report.md` | Loads the workbook into `data/marico.db` and writes the data-quality report |
 | `.venv/bin/python -m agent.context R003` | Prints the call brief the agent would use for a retailer (`--json` for everything) |
-| `.venv/bin/python -m agent.voice.server` | Voice call in the browser at http://localhost:7860 (needs `pip install -e '.[voice]'`) |
+| `.venv/bin/python -m agent.voice.server` | Voice call in the browser at http://localhost:7860, operations dashboard at `/dashboard` (needs `pip install -e '.[voice]'`; `--save` keeps outcomes, `--demo-data` starts with a sample day) |
+| `.venv/bin/python -m api.server --demo` | Order API and operations dashboard on their own at http://localhost:8000 (without `--demo`: the real outcome store) |
 | `.venv/bin/python -m evals.voice_smoke --scenario CS04` | Automated voice call: the simulated retailer speaks real audio; scored like Phase 3 |
 | `.venv/bin/python -m agent.chat R003` | Talk to the agent in the terminal: you play the retailer (`--tools` shows tool calls; nothing is saved unless `--save`; `--language unknown` calls as if we didn't know the shop's language) |
 | `.venv/bin/python -m evals.run_call_eval` | Whole calls against a simulated retailer: CS01–CS19 and the 6 surprise scenarios (`--oracle` runs offline; `--langs` for other languages); `--scenarios L1,L2,L3,L4` for unknown or wrong languages) |
@@ -60,3 +62,7 @@ point `MARICO_WORKBOOK` at it. It is git-ignored.
 
 Confirmed orders are written as JSON files to `data/outputs/orders/`. Other outcomes are
 appended to `data/outputs/<kind>.jsonl`.
+
+`api/` holds the order API and the data behind the operations dashboard (`routes.py`), the
+stand-alone server (`server.py`) and the sample day of calls (`demo_data.py`). The pages are
+`web/call.html` and `web/dashboard.html`.

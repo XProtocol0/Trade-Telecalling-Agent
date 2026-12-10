@@ -11,18 +11,40 @@ voice, is done ([docs/voice.md](docs/voice.md)). Phase 5, the order API and oper
 dashboard, is done ([docs/order_api.md](docs/order_api.md)). The written deliverables B–E and the
 demo script are in [docs/deliverables/](docs/deliverables/README.md).
 
-## Setup
+## Quick start
 
-Requires Python 3.11 or newer. Docker is not used.
+You need Python 3.11 or newer, a Sarvam API key (https://dashboard.sarvam.ai), Chrome, and a
+headset. Docker is not used. A voice call costs about ₹3 in Sarvam credit.
 
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -e '.[dev,llm]'      # add ,voice for the voice call (Phase 4); ,api for the dashboard alone
-cp .env.example .env      # API keys are only needed from Phase 2 onwards
-```
+1. **Install** (from the repo root):
+   ```bash
+   python3 -m venv .venv
+   .venv/bin/pip install -e '.[dev,llm,voice,api]'
+   ```
+2. **Add the data.** Put `Marico_Synthetic_Data.xlsx` in the repo root (it is git-ignored), or
+   set `MARICO_WORKBOOK` to its path. The database `data/marico.db` is built from it on first use.
+3. **Add your key.** `cp .env.example .env`, then set `SARVAM_API_KEY=` in `.env`. The other
+   keys are optional.
+4. **Check it works offline** (no key or credit needed):
+   ```bash
+   .venv/bin/python -m pytest -q                       # about 500 tests, ~10 s
+   .venv/bin/python -m evals.run_call_eval --oracle     # the 25 call scenarios, scripted
+   ```
+5. **Start the voice agent:**
+   ```bash
+   .venv/bin/python -m agent.voice.server              # add --demo-data for a sample day on the dashboard
+   ```
+6. **Make a call.** Open http://localhost:7860 in Chrome and put the headset on. Pick a shop
+   (R003 Friends Provisions, Hindi, is the demo shop), press Call, allow the microphone, and
+   answer as the shopkeeper: "हाँ जी, हैलो?". The page shows the conversation, the order as it
+   changes, the agent's actions (tool calls) and response times. Press Hang up to end.
+7. **See the result.** Open http://localhost:7860/dashboard: the call, the order and any
+   follow-ups. Calls are kept until the server stops; add `--save` in step 5 to keep them in
+   `data/outputs/`.
 
-The synthetic workbook `Marico_Synthetic_Data.xlsx` must be in the repo root, or you can
-point `MARICO_WORKBOOK` at it. It is git-ignored.
+No microphone, or want to see the logic step by step? Talk to the same agent in the terminal:
+`.venv/bin/python -m agent.chat R003 --tools`. The live demo plan, with the six surprise
+scenarios, is in [docs/deliverables/demo_script.md](docs/deliverables/demo_script.md).
 
 ## Commands
 
